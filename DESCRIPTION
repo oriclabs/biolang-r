@@ -2,7 +2,7 @@ Package: biolang
 Type: Package
 Title: The 'BioLang' Bioinformatics Engine
 Version: 1.9.0
-Authors@R: person("Raj", "Bandi", role = c("aut", "cre"), email = "raj@oriclabs.com")
+Authors@R: person("Raj", "Bandi", role = c("aut", "cre"), email = "oriclabsau@gmail.com")
 Description: Runs 'BioLang' code and calls its builtin functions with R
     values: vectors, lists, data frames and matrices go in, and come back
     the same way. Sequences, sets and values R has no type for have small
@@ -17,4 +17,4 @@ Config/rextendr/version: 0.4.0
 NeedsCompilation: yes
 Packaged: 2026-12-10 22:02:03 UTC; runner
 Author: Raj Bandi [aut, cre]
-Maintainer: Raj Bandi <raj@oriclabs.com>
+Maintainer: Raj Bandi <oriclabsau@gmail.com>
