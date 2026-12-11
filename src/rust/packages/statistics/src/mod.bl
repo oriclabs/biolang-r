@@ -1,0 +1,114 @@
+# statistics — Statistical analysis for BioLang
+#
+# Quick start:
+#   import "statistics" as stat
+#
+#   let adj = stat.bh(p_values)
+#   stat.fisher(8, 2, 1, 5)
+#   stat.permtest(group_a, group_b, n=10000)
+#   stat.bootstrap(values, conf=0.95)
+#   stat.inflation(gwas_pvalues)
+#   stat.proportion_ci(344, 470)
+#   stat.risk_comparison(344, 126, 367, 1364)
+#   stat.bayes_proportion(7, 20)
+
+import "statistics/src/tests"      as tests
+import "statistics/src/correction" as corr
+import "statistics/src/explore"    as eda
+import "statistics/src/tasks"      as tasks
+import "statistics/src/intervals"  as intervals
+import "statistics/src/bayes"      as bayes
+
+fn bh(p_values)                         { corr.bh(p_values) }
+fn bonferroni(p_values)                  { corr.bonferroni(p_values) }
+fn inflation(p_values)                   { corr.inflation(p_values) }
+fn significant(p_values, t=0.05)         { corr.significant(p_values, t) }
+fn fisher(a, b, c, d)                    { tests.fisher(a, b, c, d) }
+fn chi2(observed, expected)              { tests.chi2(observed, expected) }
+fn permtest(a, b, n=1000)               { tests.permtest(a, b, n) }
+fn bootstrap(values, n=1000, conf=0.95) { tests.bootstrap(values, n, conf) }
+fn pearson(x, y)                         { tests.pearson(x, y) }
+
+# Explainable exploration. These functions return Records containing the
+# calculated facts, clues, alternatives, limitations, and reproducible choices.
+# They never delete outliers, transform values, or select a test automatically.
+fn explore(values, options = ({}))              { eda.explore(values, options) }
+fn compare(values, groups, options = ({}))      { eda.compare(values, groups, options) }
+fn relationship(x, y, options = ({}))           { eda.relationship(x, y, options) }
+fn categorical(values, options = ({}))          { eda.categorical(values, options) }
+fn guide(report, context = ({}))                { eda.guide(report, context) }
+fn explain(report, detail = "learning")         { eda.explain(report, detail) }
+fn distribution_plot(values, options = ({}))    { eda.distribution_plot(values, options) }
+fn distribution_ascii(values, options = ({}))   { eda.distribution_ascii(values, options) }
+fn normal_diagram(values = [], options = ({}))  { eda.normal_diagram(values, options) }
+fn visualize(report, options = ({}))            { eda.visualize(report, options) }
+fn show(report, options = ({}))                 {
+    if is_record(report) {
+        if contains(keys(report), "schema") and report.schema == "biolang.stats.task/v1" {
+            tasks.explain_task(report)
+        } else {
+            eda.show(report, options)
+        }
+    } else {
+        eda.show(report, options)
+    }
+}
+fn preprocessing(values, options = ({}))        { eda.preprocessing(values, options) }
+fn profile(data, options = ({}))                 { eda.profile(data, options) }
+fn missingness(data, options = ({}))             { eda.missingness(data, options) }
+fn design_check(data, options = ({}))            { eda.design_check(data, options) }
+fn preview_transform(values, method, options = ({})) { eda.preview_transform(values, method, options) }
+fn uncertainty(values, options = ({}))           { eda.uncertainty(values, options) }
+fn shape(values, options = ({}))                 { eda.shape(values, options) }
+fn normal_qq_plot(values, options = ({}))        { eda.normal_qq_plot(values, options) }
+fn group_plot(values, groups, options = ({}))    { eda.group_plot(values, groups, options) }
+fn facet_plot(values, facets, options = ({}))    { eda.facet_plot(values, facets, options) }
+fn relationship_plot(x, y, options = ({}))       { eda.relationship_plot(x, y, options) }
+fn categorical_plot(values, options = ({}))      { eda.categorical_plot(values, options) }
+fn missingness_plot(data, options = ({}))        { eda.missingness_plot(data, options) }
+fn normalization_guide(matrix, options = ({}))   { eda.normalization_guide(matrix, options) }
+fn associations(data, options = ({}))            { eda.associations(data, options) }
+fn scan(data, options = ({}))                    { eda.scan(data, options) }
+fn overview_ascii(data, options = ({}))          { eda.overview_ascii(data, options) }
+fn linear_diagnostics(x, y, options = ({}))      { eda.linear_diagnostics(x, y, options) }
+fn linear_diagnostic_plot(x, y, options = ({}))  { eda.linear_diagnostic_plot(x, y, options) }
+fn report(data, options = ({}))                  { eda.report(data, options) }
+fn distribution_clues(values, options = ({}))   { eda.distribution_clues(values, options) }
+fn multiple_linear_diagnostics(predictors, outcome, options = ({})) { eda.multiple_linear_diagnostics(predictors, outcome, options) }
+fn omics_profile(matrix, options = ({}))         { eda.omics_profile(matrix, options) }
+fn robust_linear_diagnostics(predictors, outcome, options = ({})) { eda.robust_linear_diagnostics(predictors, outcome, options) }
+fn weighted_summary(values, weights, options = ({})) { eda.weighted_summary(values, weights, options) }
+fn time_series_diagnostics(values, options = ({})) { eda.time_series_diagnostics(values, options) }
+fn cluster_diagnostics(values, clusters, options = ({})) { eda.cluster_diagnostics(values, clusters, options) }
+fn means(values, options = ({})) { eda.means(values, options) }
+fn decision_map(options = ({})) { eda.decision_map(options) }
+fn glm_diagnostics(predictors, outcome, options = ({})) { eda.glm_diagnostics(predictors, outcome, options) }
+fn random_intercept_model(predictors, outcome, clusters, options = ({})) { eda.random_intercept_model(predictors, outcome, clusters, options) }
+fn cox_diagnostics(time, event, predictors, options = ({})) { eda.cox_diagnostics(time, event, predictors, options) }
+
+# Task-first analyses. Each returns the selected method, assumptions,
+# alternatives, interpretation, and equivalent low-level BioLang.
+fn compare_groups(group_a, group_b, options = ({})) { tasks.compare_groups(group_a, group_b, options) }
+fn compare_many(groups, options = ({})) { tasks.compare_many(groups, options) }
+fn count_association(counts, options = ({})) { tasks.count_association(counts, options) }
+fn stratified_association(strata, options = ({})) { tasks.stratified_association(strata, options) }
+fn numeric_relationship(x, y, options = ({})) { tasks.numeric_relationship(x, y, options) }
+fn paired_change(before, after, options = ({})) { tasks.paired_change(before, after, options) }
+fn dose_response(dose, outcome, options = ({})) { tasks.dose_response(dose, outcome, options) }
+fn survival_summary(time, event, options = ({})) { tasks.survival_summary(time, event, options) }
+fn meta_summary(effects, variances, options = ({})) { tasks.meta_summary(effects, variances, options) }
+fn task_catalog() { tasks.task_catalog() }
+fn explain_task(result) { tasks.explain_task(result) }
+
+# Estimates with their intervals. Each result names the method it used.
+fn proportion_ci(successes, total, options = ({})) { intervals.proportion_ci(successes, total, options) }
+fn risk_comparison(events_1, non_events_1, events_2, non_events_2, options = ({})) { intervals.risk_comparison(events_1, non_events_1, events_2, non_events_2, options) }
+fn kappa(counts, options = ({})) { intervals.kappa(counts, options) }
+fn limits_of_agreement(a, b, options = ({})) { intervals.limits_of_agreement(a, b, options) }
+fn prediction_interval(effects, variances, options = ({})) { intervals.prediction_interval(effects, variances, options) }
+fn mean_ci(values, options = ({})) { intervals.mean_ci(values, options) }
+
+# Bayesian estimates with an exact posterior. Each result names its prior.
+fn bayes_proportion(successes, total, options = ({})) { bayes.proportion(successes, total, options) }
+fn bayes_rate(events, exposure, options = ({})) { bayes.rate(events, exposure, options) }
+fn bayes_compare_proportions(successes_1, total_1, successes_2, total_2, options = ({})) { bayes.compare_proportions(successes_1, total_1, successes_2, total_2, options) }

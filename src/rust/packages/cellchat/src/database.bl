@@ -1,0 +1,65 @@
+# Curated ligand-receptor pair database for cell-cell communication analysis.
+# Each entry: [ligand_name, receptor_name, pathway]
+# Gene names follow HGNC symbols; indices are resolved at runtime via resolve_lr_pairs().
+
+fn default_lr_database() {
+  [
+    # Growth factors / RTK signalling
+    ["VEGFA",    "KDR",      "VEGF"],
+    ["VEGFA",    "FLT1",     "VEGF"],
+    ["EGF",      "EGFR",     "EGF"],
+    ["HGF",      "MET",      "HGF"],
+    ["IGF1",     "IGF1R",    "IGF"],
+    ["FGF2",     "FGFR1",    "FGF"],
+    ["PDGFA",    "PDGFRA",   "PDGF"],
+    # Cytokines / interleukins
+    ["IL6",      "IL6R",     "IL6"],
+    ["TNF",      "TNFRSF1A", "TNF"],
+    ["IFNG",     "IFNGR1",   "IFN"],
+    ["IL1B",     "IL1R1",    "IL1"],
+    ["IL10",     "IL10RA",   "IL10"],
+    ["CXCL12",   "CXCR4",    "CXCL12"],
+    ["CCL2",     "CCR2",     "CCL2"],
+    # Notch / Wnt developmental signalling
+    ["DLL1",     "NOTCH1",   "Notch"],
+    ["JAG1",     "NOTCH2",   "Notch"],
+    ["WNT5A",    "FZD1",     "WNT"],
+    ["WNT5A",    "FZD2",     "WNT"],
+    ["WNT3A",    "FZD5",     "WNT"],
+    # Immune checkpoint
+    ["CD274",    "PDCD1",    "PD-L1/PD-1"],
+    ["CD80",     "CTLA4",    "CD28"],
+    ["CD86",     "CTLA4",    "CD28"],
+    ["CD80",     "CD28",     "CD28"],
+    ["TNFSF13B", "TNFRSF13B","BAFF"],
+    # ECM / adhesion / remodelling
+    ["FN1",      "ITGA5",    "FN1"],
+    ["COL1A1",   "ITGB1",    "Collagen"],
+    ["COL4A1",   "ITGB1",    "Collagen"],
+    ["THBS1",    "CD36",     "THBS"],
+    ["POSTN",    "ITGAV",    "POSTN"],
+    ["TGFB1",    "TGFBR1",   "TGF-beta"],
+    # MHC / antigen presentation
+    ["HLA-A",    "CD8A",     "MHC-I"],
+    ["HLA-DRA",  "CD4",      "MHC-II"],
+    # Complement / innate
+    ["C3",       "C3AR1",    "Complement"],
+    ["C5",       "C5AR1",    "Complement"],
+  ]
+}
+
+# Map gene names to gene (column) indices using the gene list of a singlecell
+# object. Pairs where either gene is absent from the list are dropped.
+# Returns: List<[ligand_idx, receptor_idx, pathway]>
+fn resolve_lr_pairs(lr_database, gene_list) {
+  let resolved = []
+  for pair in lr_database {
+    let li = find_index(gene_list, |g| g == pair[0])
+    let ri = find_index(gene_list, |g| g == pair[1])
+    if li >= 0 and ri >= 0 {
+      let pathway = if len(pair) >= 3 { pair[2] } else { pair[0] + "-" + pair[1] }
+      resolved = push(resolved, [li, ri, pathway])
+    }
+  }
+  resolved
+}

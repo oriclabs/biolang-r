@@ -1,0 +1,11 @@
+[package]
+name = "bl-compiler"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "Bytecode compiler for BioLang (experimental)"
+
+[dependencies]
+bl-core = { path = "../bl-core" }

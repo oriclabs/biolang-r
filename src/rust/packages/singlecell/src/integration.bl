@@ -1,0 +1,319 @@
+# singlecell/src/integration.bl — Multi-sample batch correction
+#
+# Paper-derived CCA/RPCA anchor integration plus embedding-level batch methods.
+
+import "singlecell/src/preprocess" as _pre
+
+## integrate(obj, batch_ids) → Record
+##
+## Correct batch effects in PCA space by centering every batch on the
+## global component means. This is a deterministic baseline for exploratory
+## integration; use Harmony or fastMNN for complex batch structure.
+##
+## batch_ids — List<Int>, one batch label per cell (same length as n_cells).
+##
+## Adds obj.integrated_embedding (cells x components) and obj.batch_ids.
+fn center_batches(obj, batch_ids) {
+    let prepared = if contains(keys(obj), "pca_scores") { obj } else { _pre.run_pca(obj) }
+    let corrected = sc_integrate(prepared.pca_scores, batch_ids)
+    {... prepared, integrated_embedding: corrected, batch_ids: batch_ids}
+}
+
+# Backwards-compatible name for BioLang's original global-centering method.
+# New multi-object analyses should use find_integration_anchors() followed by
+# integrate_data(); this function intentionally remains an embedding operation.
+fn integrate(obj, batch_ids) { center_batches(obj, batch_ids) }
+
+## harmony(obj, batch_ids) → Record
+##
+## Harmony (Korsunsky et al. 2019): soft-cluster the cells with a penalty that
+## rewards clusters containing a mixture of batches, then regress the batch out
+## within each cluster. Correcting per cluster is the point — a batch can shift
+## T cells one way and monocytes another, and one global offset cannot remove
+## both.
+##
+## `integrate` above is a single global per-batch centering. It is a reasonable
+## baseline and it is not Harmony; the builtin has existed for a while but the
+## package never surfaced it, so anyone following the docs got the weaker method
+## while believing otherwise.
+##
+## Adds obj.integrated_embedding and obj.batch_ids.
+fn harmony(obj, batch_ids, theta = nil, n_clusters = nil) {
+    let prepared = if contains(keys(obj), "pca_scores") { obj } else { _pre.run_pca(obj) }
+    let opts = {theta: _or(theta, 2.0), n_clusters: _or(n_clusters, 0)}
+    let corrected = if opts.n_clusters > 0 {
+        harmony_integrate(prepared.pca_scores, batch_ids,
+                          {theta: opts.theta, n_clusters: opts.n_clusters})
+    } else {
+        harmony_integrate(prepared.pca_scores, batch_ids, {theta: opts.theta})
+    }
+    {... prepared, integrated_embedding: corrected, batch_ids: batch_ids}
+}
+
+fn _or(v, d) { if v == nil { d } else { v } }
+
+## integrate_from_column(obj, batch_col) → Record
+##
+## Convenience wrapper when batch metadata is stored as a list in the object.
+## batch_col — name of a top-level field on obj holding List<Int> batch labels,
+## e.g. obj.batch_ids after a merge. This is not an `obs` column; for those,
+## pass col(obj.obs, name) to integrate() directly.
+fn integrate_from_column(obj, batch_col) {
+    let batch_ids = obj[batch_col]
+    integrate(obj, batch_ids)
+}
+
+## merge(obj_a, obj_b, batch_a, batch_b) → Record
+##
+## Merge two single-cell objects and assign batch labels.
+## Both objects must have the same genes (same n_genes and same gene order).
+## Returns a new merged object with obj.batch_ids set.
+fn merge(obj_a, obj_b, batch_a = 0, batch_b = 1) {
+    sc_merge_objects(obj_a, obj_b, batch_a, batch_b)
+}
+
+## select_integration_features(obj_a, obj_b, n_features) -> List<Int>
+##
+## Rank features by their appearance in either dataset's VST list. Both
+## objects must describe the same genes in the same order; this explicit rule
+## prevents positional feature mismatches from producing plausible nonsense.
+fn select_integration_features(obj_a, obj_b, n_features = 2000) {
+    if obj_a.genes != obj_b.genes {
+        error("sc.select_integration_features: objects must have identical genes in identical order")
+    }
+    let a = if contains(keys(obj_a), "hvg") { obj_a } else {
+        let normalized = if contains(keys(obj_a), "norm_matrix") { obj_a } else { _pre.normalize(obj_a) }
+        _pre.variable_genes(normalized, n_features)
+    }
+    let b = if contains(keys(obj_b), "hvg") { obj_b } else {
+        let normalized = if contains(keys(obj_b), "norm_matrix") { obj_b } else { _pre.normalize(obj_b) }
+        _pre.variable_genes(normalized, n_features)
+    }
+    let a_is_sct = contains(keys(a), "norm_method") and a.norm_method == "sctransform"
+    let b_is_sct = contains(keys(b), "norm_method") and b.norm_method == "sctransform"
+    # Seurat's SelectIntegrationFeatures takes each dataset's *variable
+    # features* -- its top ranked genes, not its whole axis -- unions them,
+    # and orders by how many datasets called a gene variable, breaking ties on
+    # median rank. The union is what makes the first key mean anything.
+    #
+    # This used to intersect the two complete rankings whenever both samples
+    # were SCT. Intersecting everything makes `datasets` equal to two for every
+    # candidate, so the primary sort key is inert and the rule silently
+    # degenerates to "median rank over all genes" -- a different selection
+    # rule wearing the right shape. Measured against Seurat on the HBC pair it
+    # agreed on 90.8% of 3,000 features with a rank correlation of 0.937.
+    #
+    # Capping each ranking at `n_features` is what makes SCT match: an external
+    # provider materialises residuals for every kept gene, so `hvg_ranked` is
+    # the full axis, where Seurat's VariableFeatures(SCT) is already the top
+    # 3,000. The shared-axis filter below still applies, because the two
+    # samples keep different gene sets and a feature without a residual in both
+    # cannot be integrated.
+    let rank_a_all = if contains(keys(a), "hvg_ranked") { a.hvg_ranked } else { a.hvg }
+    let rank_b_all = if contains(keys(b), "hvg_ranked") { b.hvg_ranked } else { b.hvg }
+    let rank_a = take(rank_a_all, n_features)
+    let rank_b = take(rank_b_all, n_features)
+    let candidates = (rank_a + rank_b) |> unique |> filter(|gene| {
+        (not a_is_sct or contains(a.hvg, gene)) and
+        (not b_is_sct or contains(b.hvg, gene))
+    })
+    # R's table()/sort() path breaks equal dataset-count and median-rank ties
+    # lexicographically by feature name. Candidate insertion order is not an
+    # equivalent tie-break and changes the CCA column order even when the set
+    # is identical, which in turn perturbs a bounded iterative decomposition.
+    let lexical_names = candidates |> map(|gene| obj_a.genes[gene]) |> sort
+    let selected = candidates
+        |> map(|gene| {
+            let ia = find_index(rank_a, |candidate| candidate == gene)
+            let ib = find_index(rank_b, |candidate| candidate == gene)
+            let datasets = (if ia >= 0 { 1 } else { 0 }) + (if ib >= 0 { 1 } else { 0 })
+            let median_rank = if ia >= 0 and ib >= 0 {
+                (float(ia) + float(ib)) / 2.0
+            } else if ia >= 0 { float(ia) } else { float(ib) }
+            {gene: gene, datasets: datasets, median_rank: median_rank,
+             lexical_rank: find_index(lexical_names, |name| name == obj_a.genes[gene])}
+        })
+        |> sort(|left, right| {
+            if left.datasets != right.datasets {
+                right.datasets - left.datasets
+            } else {
+                let rank_delta = left.median_rank - right.median_rank
+                if rank_delta != 0.0 { rank_delta }
+                else { left.lexical_rank - right.lexical_rank }
+            }
+        })
+        |> take(n_features)
+        |> map(|row| row.gene)
+    if len(selected) < n_features and len(candidates) >= n_features {
+        error("sc.select_integration_features: internal feature ranking lost candidates")
+    }
+    selected
+}
+
+fn _integration_input(obj, features) {
+    let normalized = if contains(keys(obj), "norm_matrix") { obj } else { _pre.normalize(obj) }
+    let columns = if contains(keys(normalized), "norm_method") and
+                     normalized.norm_method == "sctransform" {
+        features |> map(|feature| {
+            let column = find_index(normalized.hvg, |candidate| candidate == feature)
+            if column < 0 {
+                error("sc.find_integration_anchors: SCT residual missing for integration feature " +
+                      normalized.genes[feature] + "; increase the feature cap in " +
+                      "sc.sctransform(obj, n, covariates) before selecting cross-sample features")
+            }
+            column
+        })
+    } else { features }
+    let selected = {... normalized,
+        hvg: features,
+        hvg_matrix: select_cols(normalized.norm_matrix, columns),
+        hvg_genes: features |> map(|j| normalized.genes[j])
+    }
+    # PrepSCTIntegration supplies Pearson residuals in scale.data and Seurat's
+    # SCT anchor path explicitly disables ScaleData. Scaling those residuals a
+    # second time changes the CCA, anchor filter, and weighting PCA.
+    if contains(keys(normalized), "norm_method") and
+       normalized.norm_method == "sctransform" {
+        selected.hvg_matrix
+    } else {
+        _pre.scale(selected).scaled_matrix
+    }
+}
+
+## find_integration_anchors(obj_a, obj_b, ...) -> AnchorSet
+##
+## Find mutual nearest-neighbour anchors in a shared CCA space (default), or
+## in reciprocal PCA projections with reduction="rpca". The matrices used for
+## matching are log-normalized, VST-selected, and scaled independently.
+##
+## `compatibility` is an optional process-neutral Record for strict replay.
+## It may supply `left_embedding`, `right_embedding`, and `filter_features`
+## produced by an independently installed decomposition provider. BioLang
+## still performs neighbour search, filtering, and scoring. Ordinary analyses
+## should leave it nil and use the native MIT implementation.
+fn find_integration_anchors(obj_a, obj_b, reduction = "cca", n_features = 2000,
+                            dims = 30, k_anchor = 5, k_score = 30,
+                            k_filter = 200, max_features = 200,
+                            compatibility = nil) {
+    let features = select_integration_features(obj_a, obj_b, n_features)
+    let left = _integration_input(obj_a, features)
+    let right = _integration_input(obj_b, features)
+    let native_opts = {
+        reduction: reduction, dims: dims, k_anchor: k_anchor,
+        k_filter: k_filter, k_score: k_score, max_features: max_features
+    }
+    let native = if compatibility == nil {
+        sc_find_anchors(left, right, native_opts)
+    } else if compatibility == "external" {
+        sc_find_anchors(left, right, {
+            reduction: reduction, dims: dims, k_anchor: k_anchor,
+            k_filter: k_filter, k_score: k_score,
+            max_features: max_features, external_provider: "auto"
+        })
+    } else {
+        let has_left = contains(keys(compatibility), "left_embedding")
+        let has_right = contains(keys(compatibility), "right_embedding")
+        if has_left != has_right {
+            error("sc.find_integration_anchors: compatibility must provide both " +
+                  "left_embedding and right_embedding")
+        }
+        if contains(keys(compatibility), "provider") and not has_left {
+            sc_find_anchors(left, right, {
+                reduction: reduction, dims: dims, k_anchor: k_anchor,
+                k_filter: k_filter, k_score: k_score,
+                max_features: max_features,
+                external_provider: compatibility.provider
+            })
+        } else if contains(keys(compatibility), "filter_features") {
+            sc_find_anchors(left, right, {
+                reduction: reduction, dims: dims, k_anchor: k_anchor,
+                k_filter: k_filter, k_score: k_score,
+                max_features: max_features,
+                left_embedding: compatibility.left_embedding,
+                right_embedding: compatibility.right_embedding,
+                filter_features: compatibility.filter_features
+            })
+        } else {
+            sc_find_anchors(left, right, {
+                reduction: reduction, dims: dims, k_anchor: k_anchor,
+                k_filter: k_filter, k_score: k_score,
+                max_features: max_features,
+                left_embedding: compatibility.left_embedding,
+                right_embedding: compatibility.right_embedding
+            })
+        }
+    }
+    {... native,
+        reference: obj_a,
+        query: obj_b,
+        features: features,
+        feature_names: features |> map(|j| obj_a.genes[j]),
+        left_matrix: left,
+        right_matrix: right,
+        method: "seurat_mit_5_5_1_anchor",
+        compute_backend: native.compute_method
+    }
+}
+
+## integrate_data(anchor_set, k_weight, sd_weight, compatibility) -> Record
+##
+## Correct the query expression locally from nearby scored anchors, then merge
+## it with the unmodified reference. The integrated expression assay contains
+## integration features; the RNA assay/raw matrix remains available unchanged.
+##
+## For strict replay, `compatibility` may contain `weight_reduction` and a
+## `pca` options Record accepted by sc_pca(), for example an externally seeded
+## restarted-Lanczos solve. It is optional and does not introduce a runtime
+## dependency on the process that generated those numeric artifacts.
+fn integrate_data(anchor_set, k_weight = 100, sd_weight = 1.0,
+                  compatibility = nil) {
+    let integration_opts = if compatibility != nil and
+                              contains(keys(compatibility), "weight_reduction") {
+        {k_weight: k_weight, sd_weight: sd_weight,
+         weight_reduction: compatibility.weight_reduction}
+    } else if contains(keys(anchor_set), "weight_reduction") {
+        {k_weight: k_weight, sd_weight: sd_weight,
+         weight_reduction: anchor_set.weight_reduction}
+    } else { {k_weight: k_weight, sd_weight: sd_weight} }
+    let integrated = sc_integrate_anchors(
+        anchor_set.left_matrix, anchor_set.right_matrix, anchor_set,
+        integration_opts
+    )
+    let merged = sc_merge_objects(anchor_set.reference, anchor_set.query, 0, 1)
+    # Seurat's anchor dimensions and downstream PCA dimensions are separate
+    # choices. HBC uses the FindIntegrationAnchors default (30), then computes
+    # enough integrated PCs for downstream dims=1:40. Tying PCA width to the
+    # anchor width made that published workflow impossible to express.
+    # Seurat's RunPCA applies irlba directly to the integrated SCT scale.data;
+    # it does not center those residual columns again. This matters after
+    # integration because correction can leave small non-zero feature means.
+    let pca = if compatibility != nil and contains(keys(compatibility), "pca") {
+        sc_pca(integrated, 50, false, compatibility.pca)
+    } else if contains(keys(anchor_set), "external_provider") {
+        sc_pca(integrated, 50, false, {
+            solver: "external", external_provider: anchor_set.external_provider
+        })
+    } else { sc_pca(integrated, 50, false) }
+    let assays = if contains(keys(merged), "assays") { merged.assays } else { ({}) }
+    let reductions = if contains(keys(merged), "reductions") { merged.reductions } else { ({}) }
+    {... merged,
+        active_assay: "integrated",
+        integrated_matrix: integrated,
+        integrated_features: anchor_set.feature_names,
+        integrated_embedding: pca.scores,
+        pca: pca,
+        pca_scores: pca.scores,
+        pca_loadings: pca.loadings,
+        integration_method: "seurat_mit_5_5_1_" + anchor_set.reduction,
+        assays: {... assays, integrated: {
+            layers: {data: integrated, scale_data: integrated},
+            variable_features: anchor_set.feature_names
+        }},
+        reductions: {... reductions, integrated_pca: {
+            embeddings: pca.scores,
+            loadings: pca.loadings,
+            explained_variance: pca.explained_variance,
+            key: "iPC_"
+        }}
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "bl-jit"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "JIT compilation via Cranelift for BioLang hot loops"
+
+[features]
+default = []
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-jit",
+]
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+bl-compiler = { path = "../bl-compiler" }
+
+cranelift-codegen = { version = "0.112", optional = true }
+cranelift-frontend = { version = "0.112", optional = true }
+cranelift-module = { version = "0.112", optional = true }
+cranelift-jit = { version = "0.112", optional = true }

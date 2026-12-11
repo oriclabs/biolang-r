@@ -1,0 +1,12 @@
+[package]
+name = "bl-refs"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "Named reference genome registry for BioLang"
+
+[dependencies]
+dirs = "6"
+toml = "0.8"

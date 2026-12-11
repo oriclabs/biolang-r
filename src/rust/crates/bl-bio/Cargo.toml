@@ -1,0 +1,23 @@
+[package]
+name = "bl-bio"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "FASTA, FASTQ, BED, GFF, VCF I/O and sequence operations for BioLang"
+
+[dependencies]
+bio-core = { path = "../bio-core" }
+bl-core = { path = "../bl-core" }
+noodles-fasta = "0.60"
+noodles-fastq = "0.22"
+noodles-bam = "0.86"
+noodles-bgzf = "0.46"
+noodles-sam = "0.82"
+noodles-core = "0.19"
+noodles-csi = "0.54"
+noodles-tabix = "0.60"
+# 0.90 is the release built on the noodles-sam/bam/fasta versions above.
+noodles-cram = "0.90"
+flate2 = "1"

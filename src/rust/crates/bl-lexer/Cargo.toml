@@ -1,0 +1,11 @@
+[package]
+name = "bl-lexer"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "Tokenizer for BioLang with pipe operators, DNA literals, and newline suppression"
+
+[dependencies]
+bl-core = { path = "../bl-core" }

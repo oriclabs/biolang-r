@@ -1,0 +1,27 @@
+# RNA-seq sample QC: library sizes, correlation, normalization.
+
+fn library_sizes(matrix) {
+  colnames(matrix) |> map(fn(name) -> sum(col(matrix, name)))
+}
+
+fn correlation(matrix) {
+  sample_correlation(matrix)
+}
+
+fn filter_genes(matrix, min_count=10, min_samples=2) {
+  filter_low_counts(matrix, min_count, min_samples)
+}
+
+fn normalize_tpm(matrix, gene_lengths) {
+  tpm_matrix(matrix, gene_lengths)
+}
+
+fn normalize_sf(matrix) {
+  let sf = size_factors(matrix)
+  let names = colnames(matrix)
+  let out = matrix
+  for j in range(0, len(names)) {
+    out = mutate(out, names[j], fn(r) -> r[names[j]] / sf[j])
+  }
+  out
+}

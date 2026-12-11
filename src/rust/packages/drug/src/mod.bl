@@ -1,0 +1,37 @@
+# drug — Drug response analysis for BioLang
+#
+# Quick start:
+#   import "drug" as drug
+#
+#   let params = drug.fit(concentrations, viabilities)
+#   params.ic50
+#   drug.auc(concentrations, viabilities)
+#   drug.bliss(80.0, 70.0, 40.0)
+#
+# What the functions compute (see tests/response.bl):
+#   - curve() evaluates bottom + (top - bottom) / (1 + (conc / ic50)^slope):
+#     `top` is the response with no drug and `bottom` at saturating dose, so
+#     viability (top 100, bottom 0) falls as the dose rises.
+#   - fit() fits that curve by least squares and needs at least four
+#     different non-zero concentrations. It reports a positive slope, so for
+#     a rising response `top` is the smaller value. Check `r2`.
+#   - bliss() is positive for synergy: expected viability minus observed.
+#   - loewe() returns 1 - CI, positive for synergy. `obs` is the observed
+#     percent inhibition (strictly between 0 and 100); the dose of each drug
+#     that alone gives it comes from the median-effect equation with slope 1.
+
+import "drug/src/response" as resp
+import "drug/src/synergy"  as syn
+
+fn fit(concs, viabs)                                  { resp.fit(concs, viabs) }
+fn curve(concs, ic50, slope, top=100.0, bottom=0.0)   { resp.curve(concs, ic50, slope, top, bottom) }
+# Mean viability over the log10 concentration range (trapezoid rule), so the
+# result is in viability units: 100 = no response, lower = more sensitive.
+fn auc(concs, viabs)                                  { resp.auc(concs, viabs) }
+# Observed combination viability minus the Bliss expectation
+# (viab_a * viab_b / 100), in percent. Negative = synergy.
+fn bliss(viab_a, viab_b, viab_combo)                  { syn.bliss(viab_a, viab_b, viab_combo) }
+# 1 - combination index. Positive = synergy, 0 = additive, negative = antagonism.
+fn loewe(ic50_a, ic50_b, conc_a, conc_b, obs=50.0)   { syn.loewe(ic50_a, ic50_b, conc_a, conc_b, obs) }
+# Table with an `ic50` column, most potent first, with a `rank` column added.
+fn rank(ic50_table)                                   { drug_rank(ic50_table, true) }

@@ -1,0 +1,8 @@
+[package]
+name = "atac"
+version = "0.1.0"
+description = "Sparse scATAC-seq quantification, TF-IDF/LSI, Harmony integration, clustering inputs, and quality control"
+authors = ["BioLang"]
+
+[lib]
+entry = "src/mod.bl"

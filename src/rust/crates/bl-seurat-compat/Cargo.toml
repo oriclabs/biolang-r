@@ -1,0 +1,11 @@
+[package]
+name = "bl-seurat-compat"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+description = "MIT/Apache compatibility kernels for Seurat-style workflows"
+
+[build-dependencies]
+cc = "1"
+

@@ -1,0 +1,12 @@
+[package]
+name = "bl-core"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "AST, Value, Table, and error types for the BioLang language"
+
+[dependencies]
+indexmap = "2"
+bio-core = { path = "../bio-core" }

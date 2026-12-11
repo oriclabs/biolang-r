@@ -1,0 +1,137 @@
+# survival/src/cox.bl — Cox proportional hazards model utilities
+#
+# Wraps the cox_ph() builtin and adds named covariates, univariate
+# screening, a hazard ratio table, and Harrell's C-index.
+
+# cox_ph() wants one row per subject; these functions take one list per
+# covariate, which is how columns usually arrive.
+fn subject_rows(covariates, n) {
+    map(range(0, n), |i| map(covariates, |column| column[i]))
+}
+
+fn two_sided_p(z) { 2.0 * (1.0 - pnorm(abs(z))) }
+
+## cox(times, events, covariates, covariate_names?) → Record
+##
+## times           — follow-up times
+## events          — 1 for an event, 0 for censored
+## covariates      — one inner list per covariate, each as long as `times`
+## covariate_names — optional labels; X1, X2, ... otherwise
+##
+## Returns the cox_ph() result with a `covariate_names` field. Tied event
+## times use the Breslow method; subjects with a missing value are left out
+## and counted in `rows_dropped`.
+fn cox(times, events, covariates, covariate_names = nil) {
+    assert len(covariates) > 0, "cox needs at least one covariate"
+    for column in covariates {
+        assert len(column) == len(times), "each covariate must have one value per subject"
+    }
+    let result = cox_ph(times, events, subject_rows(covariates, len(times)))
+    let names = if covariate_names != nil { covariate_names } else {
+        map(range(0, len(covariates)), |i| "X" + str(i + 1))
+    }
+    assert len(names) == len(covariates), "cox needs one name per covariate"
+    {
+        covariate_names: names,
+        coefficients: result.coefficients,
+        standard_errors: result.standard_errors,
+        hazard_ratios: result.hazard_ratios,
+        hazard_ratio_lower: result.hazard_ratio_lower,
+        hazard_ratio_upper: result.hazard_ratio_upper,
+        pvalues: result.pvalues,
+        concordance: result.concordance,
+        confidence_level: result.confidence_level,
+        rows_used: result.rows_used,
+        rows_dropped: result.rows_dropped
+    }
+}
+
+## cox_univariate(times, events, covariate_table) → List<Record>
+##
+## A separate one-covariate Cox model for every field of the records in
+## `covariate_table`, skipping identifier fields (patient_id, sample_id, id,
+## subject_id). Returns {covariate, hr, hr_lower_ci, hr_upper_ci, coef, se,
+## z_stat, pvalue}, smallest p-value first. These are screening results:
+## with many covariates, adjust the p-values (p_adjust) before reading them.
+fn cox_univariate(times, events, covariate_table) {
+    if len(covariate_table) == 0 {
+        return []
+    }
+    let skip = ["patient_id", "sample_id", "id", "subject_id"]
+    let names = filter(keys(covariate_table[0]), |k| len(filter(skip, |s| s == k)) == 0)
+    let results = map(names, |name| {
+        let fit = cox_ph(times, events, map(covariate_table, |row| [row[name]]))
+        let coef = fit.coefficients[0]
+        let se = fit.standard_errors[0]
+        {
+            covariate: name,
+            hr: fit.hazard_ratios[0],
+            hr_lower_ci: fit.hazard_ratio_lower[0],
+            hr_upper_ci: fit.hazard_ratio_upper[0],
+            coef: coef,
+            se: se,
+            z_stat: coef / se,
+            pvalue: two_sided_p(coef / se)
+        }
+    })
+    sort_by(results, |r| r.pvalue)
+}
+
+## hazard_ratio_table(cox_result) → List<Record>
+##
+## One row per covariate of a cox() result:
+## {covariate, hr, lower_95ci, upper_95ci, pvalue, stars}.
+fn hazard_ratio_table(cox_result) {
+    map(range(0, len(cox_result.covariate_names)), |i| {
+        let p = cox_result.pvalues[i]
+        {
+            covariate: cox_result.covariate_names[i],
+            hr: cox_result.hazard_ratios[i],
+            lower_95ci: cox_result.hazard_ratio_lower[i],
+            upper_95ci: cox_result.hazard_ratio_upper[i],
+            pvalue: p,
+            stars: if p < 0.001 { "***" } else if p < 0.01 { "**" } else if p < 0.05 { "*" } else { "ns" }
+        }
+    })
+}
+
+## c_index(times, events, predicted_risk) → Record
+##
+## Harrell's C-index: among pairs of subjects where it is known who had the
+## event first, the share in which that subject had the higher predicted
+## risk. A pair is usable when one subject had the event and the other was
+## still being followed at that moment (they left later, or were censored
+## then). Two events at the same time say nothing about order and are left
+## out. Equal risks count as half. 0.5 is chance.
+##
+## Returns {c_index, concordant_pairs, discordant_pairs, tied_pairs, total_pairs}.
+fn c_index(times, events, predicted_risk) {
+    let n = len(times)
+    let concordant = 0
+    let discordant = 0
+    let tied = 0
+    for i in range(0, n) {
+        if events[i] == 1 or events[i] == true {
+            for j in range(0, n) {
+                let j_censored = not (events[j] == 1 or events[j] == true)
+                if times[j] > times[i] or (times[j] == times[i] and j_censored) {
+                    if predicted_risk[i] > predicted_risk[j] {
+                        concordant = concordant + 1
+                    } else if predicted_risk[i] < predicted_risk[j] {
+                        discordant = discordant + 1
+                    } else {
+                        tied = tied + 1
+                    }
+                }
+            }
+        }
+    }
+    let total = concordant + discordant + tied
+    {
+        c_index: if total > 0 { (concordant + 0.5 * tied) / total } else { 0.5 },
+        concordant_pairs: concordant,
+        discordant_pairs: discordant,
+        tied_pairs: tied,
+        total_pairs: total
+    }
+}

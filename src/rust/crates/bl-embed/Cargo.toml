@@ -1,0 +1,17 @@
+[package]
+name = "bl-embed"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+description = "Running the BioLang engine inside another program: an interpreter on its own thread, for the C interface and the Python and R packages"
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+bl-lexer = { path = "../bl-lexer" }
+bl-parser = { path = "../bl-parser" }
+bl-runtime = { path = "../bl-runtime", default-features = false, features = ["zlib", "full-builtins"] }
+
+[features]
+default = ["native"]
+native = ["bl-runtime/native"]

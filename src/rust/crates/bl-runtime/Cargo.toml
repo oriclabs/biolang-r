@@ -1,0 +1,108 @@
+[package]
+name = "bl-runtime"
+version = "1.9.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang"
+homepage = "https://biolang.dev"
+description = "Tree-walking interpreter with 1000+ builtins for BioLang"
+
+[features]
+default = ["native", "gpu"]
+# Groups of domain builtins, so a WASM build can leave out what it does not
+# need (see wasm-targets.json). A module left out of the registry is
+# unreachable, and the linker drops its code. Every build but a slim WASM
+# one has them all, through full-builtins.
+builtins-omics = []  # singlecell, rnaseq, chipseq, atac, hic, methylation, proteomics, metabolomics, deconvolution, cnv, longread, microbiome, immune, crispr, qpcr, h5ad
+builtins-genetics = []  # popgen, gwas, phylo, structure, network, hmm
+builtins-clinical = []  # epi, outbreak, biostat, medcode, dose_response, drug
+builtins-plots = []  # plot, bio_plots
+builtins-excel = []  # excel
+builtins-docs = []  # markdown, graph
+builtins-ncbi = []  # ncbi_wasm
+full-builtins = ["builtins-omics", "builtins-genetics", "builtins-clinical", "builtins-plots", "builtins-excel", "builtins-docs", "builtins-ncbi"]
+zlib = ["dep:flate2"]
+# Reading spreadsheets alone (the browser build); `excel` adds writing.
+excel-read = ["dep:calamine"]
+excel = ["excel-read", "dep:rust_xlsxwriter"]
+native = ["full-builtins", "zlib", "excel", "dep:bl-refs", "dep:zip", "dep:lzma-sys", "dep:glob", "dep:ureq", "dep:bl-bio", "dep:bl-apis", "dep:suppaftp", "dep:toml", "dep:dirs", "dep:rusqlite", "dep:parquet", "dep:pdf-extract", "dep:lz4_flex", "dep:ruzstd", "dep:resvg"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+bytecode = ["dep:bl-compiler", "dep:bl-jit"]
+jit = ["bytecode", "bl-jit/jit"]
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+bl-lexer = { path = "../bl-lexer" }
+bl-parser = { path = "../bl-parser" }
+bl-bio = { path = "../bl-bio", optional = true }
+bl-apis = { path = "../bl-apis", optional = true }
+bl-compiler = { path = "../bl-compiler", optional = true }
+bl-jit = { path = "../bl-jit", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+roxmltree = "0.21"
+# Streaming XML for mzML (already built for calamine).
+quick-xml = "0.42"
+regex = "1"
+ureq = { version = "2", optional = true }
+flate2 = { version = "1", optional = true }
+# .h5ad and Cell Ranger .h5: a pure-Rust HDF5 reader, so the browser build has it too.
+hdf5-reader = "0.13"
+zip = { version = "2", optional = true }
+# zip reads .xz members through lzma-sys, which links the system's liblzma
+# when it finds one. Build it in instead, so the C interface, the Python
+# wheel and the R package need no liblzma on the machine they run on.
+lzma-sys = { version = "0.1", optional = true, features = ["static"] }
+# Excel and OpenDocument spreadsheets (read_excel). Pure Rust.
+calamine = { version = "0.39", optional = true }
+# Blosc inner codecs (zarr chunks). Both are pure Rust, so the AnnData reader
+# keeps its no-C-dependency guarantee.
+lz4_flex = { version = "0.11", optional = true, default-features = false, features = ["std"] }
+ruzstd = { version = "0.7", optional = true }
+chrono = "0.4"
+glob = { version = "0.3", optional = true }
+# Plain FTP only; ftps:// is refused (see parse_ftp_url). Without a TLS
+# feature there is no OpenSSL, so the engine cross-compiles for mobile.
+suppaftp = { version = "6", optional = true }
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+crc32fast = "1"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+rustc-hash = "2"
+bl-refs = { path = "../bl-refs", optional = true }
+toml = { version = "0.8", optional = true }
+dirs = { version = "5", optional = true }
+rusqlite = { version = "0.31", features = ["bundled", "limits"], optional = true }
+parquet = { version = "54", optional = true, default-features = false, features = ["snap"] }
+pdf-extract = { version = "0.10", optional = true }
+# PNG export: rasterises the SVG the plot builtins already produce, rather than
+# introducing a second rendering path that could disagree with the first.
+# Native only - in the browser the page can rasterise an SVG itself, and the
+# font database would be dead weight in the WASM bundle.
+resvg = { version = "0.48", optional = true, default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# Rasterises the point layer of large scatter plots. One <circle> per cell is
+# fine for the 2700 of PBMC3k and ruinous at atlas scale: a million cells is a
+# 65 MB string and a million DOM nodes. Pure Rust and no font or system
+# dependencies, so unlike resvg it compiles for wasm32 and the browser build
+# rasterises exactly as the CLI does.
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "png-format", "simd"] }
+# Browser-safe supervised learning primitives used by predictive_train().
+# SmartCore is Apache-2.0 and pure Rust. The `js` feature only supplies the
+# WebAssembly randomness backend; every BioLang-facing model also receives an
+# explicit seed so teaching runs remain reproducible.
+smartcore = { version = "=0.5.2", default-features = false, features = ["std_rand", "js"] }
+# Optional cross-vendor compute acceleration. wgpu is MIT/Apache-2.0 and uses
+# the operating system's Vulkan, Metal or DirectX 12 driver; BioLang does not
+# link to CUDA, vendor SDKs, or GPL code. The runtime probes lazily and always
+# retains the deterministic f64 CPU implementation as a fallback.
+wgpu = { version = "0.19.4", optional = true }
+pollster = { version = "0.3.0", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+rust_xlsxwriter = { version = "0.105.0", default-features = false, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bl-seurat-compat = { path = "../bl-seurat-compat" }
+tempfile = "3"

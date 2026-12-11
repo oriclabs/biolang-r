@@ -1,0 +1,93 @@
+# pathway/src/gsea.bl — Pre-ranked GSEA and leading-edge analysis
+#
+# Runs gene set enrichment analysis through the gsea() builtin (Subramanian
+# et al. 2005, permutation p-values with a fixed seed) and returns one record
+# per gene set.
+
+## gsea_preranked(ranked_genes, gene_sets) → List<Record>
+##
+## ranked_genes — List<Record{gene, score}>; the score is typically log2FC or
+##                sign(log2FC) × -log10(pvalue)
+## gene_sets    — List<Record{name, genes}> where genes is a List<String>
+##
+## A gene set is tested when it has at least 10 genes and at least 5 of them
+## appear in the ranked list. The others are returned with skipped values
+## (es 0, pvalue 1) so nothing disappears silently.
+##
+## Returns: List<Record{pathway, es, nes, pvalue, padj, n_genes, n_overlap,
+## leading_edge_genes, significant}>, strongest |NES| first. `significant`
+## uses the usual GSEA threshold of padj < 0.25.
+fn gsea_preranked(ranked_genes, gene_sets) {
+    if len(ranked_genes) == 0 or len(gene_sets) == 0 {
+        return []
+    }
+    let gene_names = ranked_genes |> map(|r| r.gene)
+    let sized = gene_sets |> map(|gs| {
+        name: gs.name,
+        genes: gs.genes,
+        n_genes: len(gs.genes),
+        n_overlap: len(filter(gs.genes, |g| contains(gene_names, g)))
+    })
+    let testable = sized |> filter(|gs| gs.n_overlap >= 5 and gs.n_genes >= 10)
+    let untestable = sized |> filter(|gs| not (gs.n_overlap >= 5 and gs.n_genes >= 10))
+
+    let fitted = if len(testable) == 0 { [] } else {
+        let ranked = table({gene: gene_names, score: ranked_genes |> map(|r| r.score)})
+        let fit = gsea(ranked, testable |> map(|gs| {name: gs.name, genes: gs.genes}))
+        range(0, len(fit)) |> map(|i| {
+            let row = fit[i]
+            let gs = filter(testable, |t| t.name == row.term)[0]
+            {
+                pathway: row.term,
+                es: row.es,
+                nes: row.nes,
+                pvalue: row.p_value,
+                padj: row.fdr,
+                n_genes: gs.n_genes,
+                n_overlap: gs.n_overlap,
+                leading_edge_genes: if row.leading_edge == "" { [] } else { split(row.leading_edge, ",") },
+                significant: row.fdr < 0.25
+            }
+        })
+    }
+    let skipped = untestable |> map(|gs| {
+        pathway: gs.name, es: 0.0, nes: 0.0, pvalue: 1.0, padj: 1.0,
+        n_genes: gs.n_genes, n_overlap: gs.n_overlap,
+        leading_edge_genes: [], significant: false
+    })
+    concat(sort_by(fitted, |r| -(abs(r.nes))), skipped)
+}
+
+## leading_edge(gsea_result, pathway_name) → List<String>
+##
+## Extract the leading edge gene set for a specific pathway from GSEA results.
+## The leading edge is the subset of genes that contribute most to the
+## enrichment score.
+##
+## gsea_result  — full results list from gsea_preranked()
+## pathway_name — exact name of the pathway to look up
+##
+## Returns: List<String> of gene names, or empty list if not found
+fn leading_edge(gsea_result, pathway_name) {
+    let hits = gsea_result |> filter(|r| r.pathway == pathway_name)
+    if len(hits) == 0 { [] } else { hits[0].leading_edge_genes }
+}
+
+## plot_enrichment(gsea_result, pathway_name) — Print one pathway's result
+##
+## Prints the enrichment score, NES, adjusted p-value and leading-edge genes
+## of one pathway from gsea_preranked(). It does not draw the running-sum
+## curve: that needs the ranked list, which the result does not carry.
+fn plot_enrichment(gsea_result, pathway_name) {
+    let hits = gsea_result |> filter(|r| r.pathway == pathway_name)
+    if len(hits) == 0 {
+        println("Pathway '" + pathway_name + "' not found in GSEA results.")
+        return nil
+    }
+    let hit = hits[0]
+    println("Enrichment: " + pathway_name)
+    println("  ES " + str(round(hit.es, 4)) + "   NES " + str(round(hit.nes, 4)) + "   padj " + str(hit.padj))
+    println("  " + str(len(hit.leading_edge_genes)) + " of " + str(hit.n_overlap) + " genes in the leading edge")
+    println("  " + join(hit.leading_edge_genes, ", "))
+    hit
+}

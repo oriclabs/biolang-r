@@ -1,0 +1,9 @@
+# Multiple testing correction
+
+fn bh(p_values)          { bh_adjust(p_values) }
+fn bonferroni(p_values)  { bonferroni_adjust(p_values) }
+fn inflation(p_values)   { genomic_inflation(p_values) }
+
+fn significant(p_values, threshold=0.05) {
+  range(0, len(p_values)) |> filter(|i| p_values[i] <= threshold)
+}

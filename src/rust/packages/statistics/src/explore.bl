@@ -1,0 +1,202 @@
+# Explainable exploratory statistics.
+#
+# The Rust runtime performs deterministic full-data calculations. This package
+# layer keeps the public API readable and leaves the structured evidence open
+# for notebooks, reports, and downstream code.
+
+fn explore(values, options = ({})) {
+    stats_explore(values, options)
+}
+
+fn compare(values, groups, options = ({})) {
+    stats_compare(values, groups, options)
+}
+
+fn relationship(x, y, options = ({})) {
+    stats_relationship(x, y, options)
+}
+
+fn categorical(values, options = ({})) {
+    stats_categories(values, options)
+}
+
+fn guide(report, context = ({})) {
+    stats_guide(report, context)
+}
+
+fn explain(report, detail = "learning") {
+    stats_explain(report, detail)
+}
+
+fn distribution_plot(values, options = ({})) {
+    stats_distribution_plot(values, options)
+}
+
+fn distribution_ascii(values, options = ({})) {
+    stats_distribution_ascii(values, options)
+}
+
+fn normal_diagram(values = [], options = ({})) {
+    stats_normal_diagram(values, options)
+}
+
+fn visualize(report, options = ({})) {
+    stats_visualize(report, options)
+}
+
+# Present a guided report in the form that best fits the current front end.
+# `auto` returns SVG: notebooks and desktop clients render it directly, while
+# the CLI's `:plot` setting converts it to terminal graphics or a file.  The
+# explanation is printed first so the visual never hides the evidence behind
+# the suggestions.  No calculation is repeated and the report is not changed.
+fn show(report, options = ({})) {
+    let option_names = keys(options)
+    let detail = if contains(option_names, "detail") { options.detail } else { "learning" }
+    let format = if contains(option_names, "format") { options.format } else { "auto" }
+    let charts = if contains(option_names, "charts") { options.charts } else { true }
+    let explanation = stats_explain(report, detail)
+
+    if format == "raw" {
+        report
+    } else if not charts {
+        explanation
+    } else if format == "ascii" {
+        explanation + "\n\n" + stats_visualize(report, {format: "ascii"})
+    } else if format == "auto" {
+        println(explanation)
+        stats_visualize(report, {format: "svg"})
+    } else if format == "svg" {
+        println(explanation)
+        stats_visualize(report, {format: "svg"})
+    } else {
+        error("stat.show(): format must be auto, ascii, svg, or raw")
+    }
+}
+
+fn preprocessing(values, options = ({})) {
+    stats_preprocess(values, options)
+}
+
+fn profile(data, options = ({})) {
+    stats_profile(data, options)
+}
+
+fn missingness(data, options = ({})) {
+    stats_missingness(data, options)
+}
+
+fn design_check(data, options = ({})) {
+    stats_design_check(data, options)
+}
+
+fn preview_transform(values, method, options = ({})) {
+    stats_transform_preview(values, method, options)
+}
+
+fn uncertainty(values, options = ({})) {
+    stats_uncertainty(values, options)
+}
+
+fn shape(values, options = ({})) {
+    stats_shape(values, options)
+}
+
+fn normal_qq_plot(values, options = ({})) {
+    stats_normal_qq_plot(values, options)
+}
+
+fn group_plot(values, groups, options = ({})) {
+    stats_group_plot(values, groups, options)
+}
+
+fn facet_plot(values, facets, options = ({})) {
+    stats_facet_plot(values, facets, options)
+}
+
+fn relationship_plot(x, y, options = ({})) {
+    stats_relationship_plot(x, y, options)
+}
+
+fn categorical_plot(values, options = ({})) {
+    stats_categorical_plot(values, options)
+}
+
+fn missingness_plot(data, options = ({})) {
+    stats_missingness_plot(data, options)
+}
+
+fn normalization_guide(matrix, options = ({})) {
+    stats_normalization_guide(matrix, options)
+}
+
+fn associations(data, options = ({})) {
+    stats_associations(data, options)
+}
+
+fn scan(data, options = ({})) {
+    stats_scan(data, options)
+}
+
+fn overview_ascii(data, options = ({})) {
+    stats_overview_ascii(data, options)
+}
+
+fn linear_diagnostics(x, y, options = ({})) {
+    stats_linear_diagnostics(x, y, options)
+}
+
+fn linear_diagnostic_plot(x, y, options = ({})) {
+    stats_linear_diagnostic_plot(x, y, options)
+}
+
+fn report(data, options = ({})) {
+    stats_report(data, options)
+}
+
+fn distribution_clues(values, options = ({})) {
+    stats_distribution_clues(values, options)
+}
+
+fn multiple_linear_diagnostics(predictors, outcome, options = ({})) {
+    stats_multiple_linear_diagnostics(predictors, outcome, options)
+}
+
+fn omics_profile(matrix, options = ({})) {
+    stats_omics_profile(matrix, options)
+}
+
+fn robust_linear_diagnostics(predictors, outcome, options = ({})) {
+    stats_robust_linear_diagnostics(predictors, outcome, options)
+}
+
+fn weighted_summary(values, weights, options = ({})) {
+    stats_weighted_summary(values, weights, options)
+}
+
+fn time_series_diagnostics(values, options = ({})) {
+    stats_time_series_diagnostics(values, options)
+}
+
+fn cluster_diagnostics(values, clusters, options = ({})) {
+    stats_cluster_diagnostics(values, clusters, options)
+}
+
+fn means(values, options = ({})) {
+    stats_means(values, options)
+}
+
+fn decision_map(options = ({})) {
+    stats_decision_map(options)
+}
+
+fn glm_diagnostics(predictors, outcome, options = ({})) {
+    stats_glm_diagnostics(predictors, outcome, options)
+}
+
+fn random_intercept_model(predictors, outcome, clusters, options = ({})) {
+    stats_random_intercept_model(predictors, outcome, clusters, options)
+}
+
+fn cox_diagnostics(time, event, predictors, options = ({})) {
+    stats_cox_diagnostics(time, event, predictors, options)
+}
