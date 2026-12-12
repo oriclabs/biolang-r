@@ -11,6 +11,9 @@ use crate::plot::{
     seurat_feature_color, silverman_bandwidth, thin_requested, thin_to_pixel_grid, PlotTheme,
     PlotThemeKind, Scale, SvgCanvas, PALETTE, SEURAT_PALETTE,
 };
+use crate::plot::{
+    heatmap_cell_name, keep_options, mark_names, mark_number, named_element, row_names, MarkName,
+};
 use crate::viz::{get_opt_usize, nums_from_value};
 
 mod genomic;
@@ -33,6 +36,9 @@ pub(crate) use distribution::*;
 
 mod embedding;
 pub(crate) use embedding::*;
+
+mod enrichment;
+use enrichment::*;
 
 mod sets;
 use sets::*;
@@ -74,6 +80,7 @@ pub fn bio_plots_builtin_list() -> Vec<(&'static str, Arity)> {
         ("density", Arity::Range(1, 2)),
         ("forest_plot", Arity::Range(1, 2)),
         ("roc_curve", Arity::Range(1, 2)),
+        ("gsea_plot", Arity::Range(2, 3)),
         ("clustered_heatmap", Arity::Range(1, 2)),
         ("pca_plot", Arity::Range(1, 2)),
         ("oncoprint", Arity::Range(1, 2)),
@@ -112,6 +119,7 @@ pub fn is_bio_plots_builtin(name: &str) -> bool {
             | "kaplan_meier"
             | "forest_plot"
             | "roc_curve"
+            | "gsea_plot"
             | "clustered_heatmap"
             | "pca_plot"
             | "oncoprint"
@@ -157,8 +165,65 @@ fn normalize_data_args(args: Vec<Value>) -> Vec<Value> {
     args
 }
 
+/// The plots that draw SVG (or a text sketch) with no plot specification
+/// behind them. Asked for `format: "spec"` or `"html"`, these used to print
+/// the text sketch and return nil; now html wraps their SVG as the other
+/// plots' html does, and spec is an error that says it is not there.
+const SVG_ONLY_PLOTS: [&str; 11] = [
+    "density",
+    "oncoprint",
+    "venn",
+    "upset",
+    "upset_plot",
+    "sequence_logo",
+    "phylo_tree",
+    "hic_map",
+    "volcano_plot",
+    "alignment_view",
+    "circos_plot",
+];
+
+fn call_svg_only_plot(name: &str, mut args: Vec<Value>) -> Result<Value> {
+    let opts = parse_options(&args);
+    let format = get_opt_str(&opts, "format", "svg").to_ascii_lowercase();
+    match format.as_str() {
+        "svg" | "ascii" => call_bio_plots_inner(name, args),
+        "html" | "canvas" => {
+            let mut svg_opts = opts.clone();
+            svg_opts.insert("format".to_string(), Value::Str("svg".into()));
+            let title = get_opt_str(&opts, "title", name).to_string();
+            args[1] = Value::Record(svg_opts.into());
+            match call_bio_plots_inner(name, args)? {
+                Value::Str(svg) => Ok(Value::Str(
+                    crate::plot::standalone_plot_html(&svg, &title).into(),
+                )),
+                other => Ok(other),
+            }
+        }
+        "spec" | "data" => Err(BioLangError::runtime(
+            ErrorKind::TypeError,
+            format!(
+                "{name}() has no plot specification; use format \"svg\" (the default), \"html\" or \"ascii\""
+            ),
+            None,
+        )),
+        other => Err(BioLangError::runtime(
+            ErrorKind::TypeError,
+            format!("{name}() unknown format '{other}', expected svg, html or ascii"),
+            None,
+        )),
+    }
+}
+
 pub fn call_bio_plots_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
     let args = normalize_data_args(args);
+    if SVG_ONLY_PLOTS.contains(&name) {
+        return call_svg_only_plot(name, args);
+    }
+    call_bio_plots_inner(name, args)
+}
+
+fn call_bio_plots_inner(name: &str, args: Vec<Value>) -> Result<Value> {
     match name {
         "manhattan" => builtin_manhattan(args),
         "qq_plot" => builtin_qq_plot(args),
@@ -170,6 +235,7 @@ pub fn call_bio_plots_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         "kaplan_meier" => builtin_kaplan_meier(args),
         "forest_plot" => builtin_forest_plot(args),
         "roc_curve" => builtin_roc_curve(args),
+        "gsea_plot" => builtin_gsea_plot(args),
         "clustered_heatmap" => builtin_clustered_heatmap(args),
         "pca_plot" => builtin_pca_plot(args),
         "oncoprint" => builtin_oncoprint(args),
@@ -576,7 +642,7 @@ fn frozen_spec_options(
             ))
         }
     };
-    for key in ["width", "height"] {
+    for key in ["width", "height", "names"] {
         if let Some(value) = render_options.get(key) {
             options.insert(key.into(), value.clone());
         }
@@ -682,6 +748,11 @@ fn builtin_volcano_plot(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
+    let gene_names = if opts.contains_key("name_col") {
+        row_names(&args[0], &opts, "volcano_plot")?
+    } else {
+        gene_names
+    };
     if fcs.is_empty() {
         return Err(BioLangError::runtime(
             ErrorKind::TypeError,
@@ -707,7 +778,7 @@ fn builtin_volcano_plot(args: Vec<Value>) -> Result<Value> {
     if fmt == "svg" {
         let w = get_opt_f64(&opts, "width", 600.0);
         let h = get_opt_f64(&opts, "height", 400.0);
-        let mut c = SvgCanvas::new(w, h);
+        let mut c = SvgCanvas::for_options(w, h, &opts);
         let x_scale = Scale {
             domain: (-x_abs, x_abs),
             range: (c.margin.left, c.margin.left + c.plot_width()),
@@ -737,6 +808,7 @@ fn builtin_volcano_plot(args: Vec<Value>) -> Result<Value> {
         // Collect top hits for labeling
         let mut top_hits: Vec<(usize, f64)> = Vec::new();
         let mut points: Vec<(f64, f64, &str)> = Vec::with_capacity(fcs.len());
+        let mut drawn = Vec::with_capacity(fcs.len());
         for i in 0..fcs.len() {
             if !neg_log_p[i].is_finite() || !fcs[i].is_finite() {
                 continue; // not a p-value or fold change: nothing to draw
@@ -749,6 +821,7 @@ fn builtin_volcano_plot(args: Vec<Value>) -> Result<Value> {
                 "#999"
             };
             points.push((x_scale.map(fcs[i]), y_scale.map(neg_log_p[i]), color));
+            drawn.push(i);
             if neg_log_p[i] > neg_log_p_cutoff && fcs[i].abs() > fc_cutoff {
                 top_hits.push((i, neg_log_p[i]));
             }
@@ -757,7 +830,24 @@ fn builtin_volcano_plot(args: Vec<Value>) -> Result<Value> {
         // thousands. The labels below stay vector; there are only ten.
         let raster = raster_choice(&opts, "volcano_plot", fcs.len())?;
         let area = c.point_area();
-        c.add_scatter(&points, 3.0, area, raster);
+        let marks = mark_names(
+            &opts,
+            "volcano_plot",
+            drawn.len(),
+            |point| neg_log_p[drawn[point]],
+            |point| MarkName {
+                label: gene_names
+                    .as_ref()
+                    .map(|names| names[drawn[point]].clone())
+                    .unwrap_or_default(),
+                value: format!(
+                    "log2 fold change {}, p {}",
+                    mark_number(fcs[drawn[point]]),
+                    mark_number(pvals[drawn[point]])
+                ),
+            },
+        )?;
+        c.add_named_scatter(&points, &marks, 3.0, area, raster);
 
         // Label top 10 most significant hits
         if let Some(ref names) = gene_names {

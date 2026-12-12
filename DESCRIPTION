@@ -9,12 +9,15 @@ Description: Runs 'BioLang' code and calls its builtin functions with R
     S3 classes.
 License: MIT + file LICENSE
 URL: https://biolang.dev, https://github.com/oriclabs/biolang
+BugReports: https://github.com/oriclabs/biolang/issues
 Encoding: UTF-8
 Depends: R (>= 4.2)
 Suggests: jsonlite
 SystemRequirements: Cargo (Rust's package manager), rustc, GNU make
 Config/rextendr/version: 0.4.0
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.2
 NeedsCompilation: yes
-Packaged: 2026-12-10 22:02:03 UTC; runner
+Packaged: 2026-12-12 22:05:50 UTC; runner
 Author: Raj Bandi [aut, cre]
 Maintainer: Raj Bandi <oriclabsau@gmail.com>

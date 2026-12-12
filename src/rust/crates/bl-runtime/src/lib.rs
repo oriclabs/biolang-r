@@ -7,6 +7,7 @@
 
 // Always available (WASM-safe)
 pub mod aliases;
+pub mod alignment_files;
 pub mod annotation;
 pub mod atac;
 pub mod bam_wasm;
@@ -23,14 +24,19 @@ pub mod crispr;
 pub mod csv;
 pub mod datetime;
 pub mod deconvolution;
+pub mod design;
 pub mod dose_response;
 pub mod drug;
 pub mod env;
 pub mod epi;
 pub mod excel;
+pub mod expression_models;
+mod formula;
+pub mod genbank;
 pub mod glm_fit;
 pub mod gpu;
 pub mod graph;
+pub mod gsea;
 pub mod gwas;
 pub mod h5ad;
 pub mod hash;
@@ -69,7 +75,9 @@ pub mod regex_ops;
 pub mod resolve;
 pub mod rnaseq;
 pub mod sas7bdat;
+pub mod search_results;
 pub mod seq;
+pub mod seq_properties;
 pub mod singlecell;
 pub mod sparse;
 pub mod stat_formats;
@@ -78,11 +86,15 @@ pub mod stats;
 mod stats_explore;
 pub mod stats_extra;
 pub mod structure;
+pub mod structure_ops;
 pub mod table_meta;
 pub mod table_ops;
 pub mod tempfiles;
+mod text_files;
 pub mod text_ops;
+pub mod tree_ops;
 pub mod value_export;
+pub mod value_fields;
 pub mod variants;
 pub mod viz;
 pub mod xport;
@@ -117,6 +129,7 @@ pub mod llm;
 pub mod nf_parse;
 #[cfg(feature = "native")]
 pub mod notify;
+pub mod options;
 #[cfg(feature = "native")]
 pub mod package;
 #[cfg(feature = "native")]
