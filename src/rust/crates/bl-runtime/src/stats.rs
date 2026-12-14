@@ -1,4 +1,5 @@
 use crate::design;
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, Table, Value};
@@ -685,6 +686,22 @@ fn require_num_list(val: &Value, func: &str) -> Result<Vec<f64>> {
     }
 }
 
+/// Numbers with a place in an order. The ranks, times or draws of a list with
+/// NaN in it mean nothing.
+fn require_known_list(val: &Value, func: &str) -> Result<Vec<f64>> {
+    let nums = require_num_list(val, func)?;
+    match nums.iter().position(|x| x.is_nan()) {
+        Some(at) => Err(BioLangError::type_error(
+            format!(
+                "{func}() value {} is NaN; leave out the values that are missing first",
+                at + 1
+            ),
+            None,
+        )),
+        None => Ok(nums),
+    }
+}
+
 fn require_str<'a>(val: &'a Value, func: &str) -> Result<&'a str> {
     match val {
         Value::Str(s) => Ok(s.as_str()),
@@ -727,7 +744,10 @@ fn builtin_mean(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_median(args: Vec<Value>) -> Result<Value> {
     let mut nums = require_num_list(&args[0], "median")?;
-    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if nums.iter().any(|x| x.is_nan()) {
+        return Ok(Value::Float(f64::NAN));
+    }
+    nums.sort_by(|a, b| a.order(b));
     let len = nums.len();
     let med = if len % 2 == 0 {
         (nums[len / 2 - 1] + nums[len / 2]) / 2.0
@@ -873,7 +893,7 @@ fn builtin_quantile(args: Vec<Value>) -> Result<Value> {
             None,
         ));
     }
-    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    nums.sort_by(|a, b| a.order(b));
     let values: Vec<Value> = probabilities
         .iter()
         .map(|&p| Value::Float(hyndman_fan_quantile(&nums, p, kind)))
@@ -889,6 +909,10 @@ fn builtin_quantile(args: Vec<Value>) -> Result<Value> {
 /// for positions that land a rounding error away from a whole number
 /// included.
 fn hyndman_fan_quantile(sorted: &[f64], p: f64, kind: u8) -> f64 {
+    // In order, NaN is last.
+    if sorted.last().is_some_and(|x| x.is_nan()) {
+        return f64::NAN;
+    }
     let n = sorted.len() as f64;
     // The order statistic at 1-based position k, held at the ends.
     let at = |k: f64| sorted[(k.max(1.0).min(n) as usize) - 1];
@@ -1003,8 +1027,8 @@ fn builtin_cor_test(args: Vec<Value>) -> Result<Value> {
         return Ok(Value::Record(fields.into()));
     }
 
-    let x = require_num_list(&args[0], "cor_test")?;
-    let y = require_num_list(&args[1], "cor_test")?;
+    let x = require_known_list(&args[0], "cor_test")?;
+    let y = require_known_list(&args[1], "cor_test")?;
     if x.len() != y.len() {
         return Err(BioLangError::runtime(
             ErrorKind::TypeError,
@@ -1265,8 +1289,10 @@ fn builtin_summary(args: Vec<Value>) -> Result<Value> {
         let sum: f64 = nums.iter().sum();
         let mean_val = sum / count as f64;
         let mut sorted = nums.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median_val = if count.is_multiple_of(2) {
+        sorted.sort_by(|a, b| a.order(b));
+        let median_val = if sorted[count - 1].is_nan() {
+            f64::NAN
+        } else if count.is_multiple_of(2) {
             (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0
         } else {
             sorted[count / 2]
@@ -1522,8 +1548,8 @@ fn builtin_str_replace(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_substr(args: Vec<Value>) -> Result<Value> {
     let s = require_str(&args[0], "substr")?;
-    let start = require_int(&args[1], "substr")? as usize;
-    let length = require_int(&args[2], "substr")? as usize;
+    let start = bl_core::bio_rows::whole_number(&args[1], "substr")?;
+    let length = bl_core::bio_rows::whole_number(&args[2], "substr")?;
     let chars: Vec<char> = s.chars().collect();
     let start = start.min(chars.len());
     let end = (start + length).min(chars.len());
@@ -1536,7 +1562,7 @@ fn builtin_substr(args: Vec<Value>) -> Result<Value> {
 fn builtin_hist(args: Vec<Value>) -> Result<Value> {
     let nums = require_num_list(&args[0], "hist")?;
     let bins = if args.len() > 1 {
-        require_int(&args[1], "hist")? as usize
+        crate::arguments::draws(&args[1], "hist")?
     } else {
         10
     };
@@ -1646,7 +1672,7 @@ fn make_record(pairs: Vec<(&str, Value)>) -> Value {
 
 fn builtin_char_at(args: Vec<Value>) -> Result<Value> {
     let s = require_str(&args[0], "char_at")?;
-    let idx = require_int(&args[1], "char_at")? as usize;
+    let idx = bl_core::bio_rows::whole_number(&args[1], "char_at")?;
     match s.chars().nth(idx) {
         Some(ch) => Ok(Value::Str(ch.to_string())),
         None => Ok(Value::Nil),
@@ -1670,7 +1696,8 @@ fn builtin_index_of(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_str_repeat(args: Vec<Value>) -> Result<Value> {
     let s = require_str(&args[0], "str_repeat")?;
-    let n = require_int(&args[1], "str_repeat")? as usize;
+    let n = usize::try_from(require_int(&args[1], "str_repeat")?.max(0)).unwrap_or(usize::MAX);
+    bl_core::memory::ensure(s.len().saturating_mul(n), "str_repeat()")?;
     Ok(Value::Str(s.repeat(n)))
 }
 
@@ -2653,10 +2680,20 @@ fn builtin_chi_square(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_fisher_exact(args: Vec<Value>) -> Result<Value> {
-    let a = require_num(&args[0], "fisher_exact")? as u64;
-    let b = require_num(&args[1], "fisher_exact")? as u64;
-    let c = require_num(&args[2], "fisher_exact")? as u64;
-    let d = require_num(&args[3], "fisher_exact")? as u64;
+    let mut cells = [0u64; 4];
+    for (cell, value) in cells.iter_mut().zip(&args) {
+        *cell = crate::arguments::whole_u64_or(Some(value), 0, "fisher_exact", "a cell count")?;
+    }
+    let [a, b, c, d] = cells;
+    if cells.iter().any(|&cell| cell > u64::from(u32::MAX))
+        || (a + b).min(a + c).min(b + d).min(c + d)
+            > bl_core::bio_core::stats_ops::FISHER_TABLE_LIMIT
+    {
+        return Err(BioLangError::type_error(
+            "fisher_exact(): the counts are too large for an exact test; chi_square() answers the same question for large counts",
+            None,
+        ));
+    }
     let options = inference_options(&args, 4, "fisher_exact", &["confidence"])?;
     let confidence = inference_confidence(options, "fisher_exact")?;
     let table = vec![vec![a as f64, b as f64], vec![c as f64, d as f64]];
@@ -2721,7 +2758,7 @@ fn builtin_fisher_exact(args: Vec<Value>) -> Result<Value> {
 /// falls back to the normal approximation and warns.
 fn has_ties(a: &[f64], b: &[f64]) -> bool {
     let mut all: Vec<f64> = a.iter().chain(b.iter()).copied().collect();
-    all.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    all.sort_by(|x, y| x.order(y));
     all.windows(2).any(|pair| (pair[0] - pair[1]).abs() < 1e-10)
 }
 
@@ -2732,8 +2769,8 @@ fn explicit_continuity(options: Option<&RecordMap>) -> bool {
 }
 
 fn builtin_wilcoxon(args: Vec<Value>) -> Result<Value> {
-    let a = require_num_list(&args[0], "wilcoxon")?;
-    let b = require_num_list(&args[1], "wilcoxon")?;
+    let a = require_known_list(&args[0], "wilcoxon")?;
+    let b = require_known_list(&args[1], "wilcoxon")?;
     let options = inference_options(
         &args,
         2,
@@ -2815,8 +2852,8 @@ fn builtin_wilcoxon(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_wilcoxon_paired(args: Vec<Value>) -> Result<Value> {
-    let a = require_num_list(&args[0], "wilcoxon_paired")?;
-    let b = require_num_list(&args[1], "wilcoxon_paired")?;
+    let a = require_known_list(&args[0], "wilcoxon_paired")?;
+    let b = require_known_list(&args[1], "wilcoxon_paired")?;
     let options = inference_options(
         &args,
         2,
@@ -2897,7 +2934,7 @@ fn builtin_wilcoxon_paired(args: Vec<Value>) -> Result<Value> {
 fn step_up_adjust(p: &[f64], factor: impl Fn(usize, usize) -> f64) -> Vec<f64> {
     let n = p.len();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|&a, &b| p[a].order(&p[b]));
     let mut adjusted = vec![0.0; n];
     let mut running = f64::INFINITY;
     for rank in (1..=n).rev() {
@@ -2912,7 +2949,7 @@ fn step_up_adjust(p: &[f64], factor: impl Fn(usize, usize) -> f64) -> Vec<f64> {
 fn hommel_adjust(p: &[f64]) -> Vec<f64> {
     let n = p.len();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|&a, &b| p[a].order(&p[b]));
     let sorted: Vec<f64> = order.iter().map(|&i| p[i]).collect();
     let start = (0..n)
         .map(|i| n as f64 * sorted[i] / (i + 1) as f64)
@@ -2943,7 +2980,10 @@ fn hommel_adjust(p: &[f64]) -> Vec<f64> {
 }
 
 fn builtin_p_adjust(args: Vec<Value>) -> Result<Value> {
-    let pvals = require_num_list(&args[0], "p_adjust")?;
+    let given = require_num_list(&args[0], "p_adjust")?;
+    // A test without an answer stays without one, and is not one of the tests
+    // corrected for, as in R's p.adjust().
+    let pvals: Vec<f64> = given.iter().copied().filter(|p| !p.is_nan()).collect();
     let method = require_str(&args[1], "p_adjust")?;
     let adjusted = match method {
         "bh" | "BH" | "fdr" => {
@@ -2972,10 +3012,14 @@ fn builtin_p_adjust(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
+    let mut adjusted = adjusted.into_iter();
     Ok(Value::List(
-        adjusted
-            .into_iter()
-            .map(Value::Float)
+        given
+            .iter()
+            .map(|p| match p.is_nan() {
+                true => Value::Float(f64::NAN),
+                false => Value::Float(adjusted.next().unwrap_or(f64::NAN)),
+            })
             .collect::<Vec<_>>()
             .into(),
     ))
@@ -3011,7 +3055,7 @@ fn builtin_normalize(args: Vec<Value>) -> Result<Value> {
                 return Ok(Value::List((vec![Value::Float(0.0); nums.len()]).into()));
             }
             let mut sorted: Vec<(usize, f64)> = nums.iter().copied().enumerate().collect();
-            sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            sorted.sort_by(|a, b| a.1.order(&b.1));
             let n = nums.len() as f64;
             let mut result = vec![0.0; nums.len()];
             for (rank, &(orig_idx, _)) in sorted.iter().enumerate() {
@@ -3176,8 +3220,8 @@ fn matrix_cell(value: &Value, func: &str) -> Result<f64> {
 }
 
 fn builtin_ks_test(args: Vec<Value>) -> Result<Value> {
-    let s1 = require_num_list(&args[0], "ks_test")?;
-    let s2 = require_num_list(&args[1], "ks_test")?;
+    let s1 = require_known_list(&args[0], "ks_test")?;
+    let s2 = require_known_list(&args[1], "ks_test")?;
     let res = bl_core::bio_core::stats_ops::kolmogorov_smirnov(&s1, &s2)
         .map_err(|e| BioLangError::runtime(ErrorKind::TypeError, e, None))?;
     Ok(make_record(vec![
@@ -3206,8 +3250,8 @@ fn wants_exact(args: &[Value], func: &str) -> Result<bool> {
 }
 
 fn builtin_spearman(args: Vec<Value>) -> Result<Value> {
-    let x = require_num_list(&args[0], "spearman")?;
-    let y = require_num_list(&args[1], "spearman")?;
+    let x = require_known_list(&args[0], "spearman")?;
+    let y = require_known_list(&args[1], "spearman")?;
     let mut res = bl_core::bio_core::stats_ops::correlation(&x, &y, "spearman")
         .map_err(|e| BioLangError::runtime(ErrorKind::TypeError, e, None))?;
     let exact = wants_exact(&args, "spearman")?;
@@ -3229,8 +3273,8 @@ fn builtin_spearman(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_kendall(args: Vec<Value>) -> Result<Value> {
-    let x = require_num_list(&args[0], "kendall")?;
-    let y = require_num_list(&args[1], "kendall")?;
+    let x = require_known_list(&args[0], "kendall")?;
+    let y = require_known_list(&args[1], "kendall")?;
     let mut res = bl_core::bio_core::stats_ops::kendall_tau(&x, &y)
         .map_err(|e| BioLangError::runtime(ErrorKind::TypeError, e, None))?;
     let exact = wants_exact(&args, "kendall")?;
@@ -3252,7 +3296,7 @@ fn builtin_kendall(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_kaplan_meier(args: Vec<Value>) -> Result<Value> {
-    let times = require_num_list(&args[0], "kaplan_meier")?;
+    let times = require_known_list(&args[0], "kaplan_meier")?;
     let Some(events_arg) = args.get(1) else {
         return Err(BioLangError::runtime(
             ErrorKind::ArityError,
@@ -4175,12 +4219,7 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         .collect();
 
     for col in 0..n {
-        let pivot = (col..n).max_by(|&i, &j| {
-            aug[i][col]
-                .abs()
-                .partial_cmp(&aug[j][col].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        let pivot = (col..n).max_by(|&i, &j| aug[i][col].abs().order(&aug[j][col].abs()))?;
         aug.swap(col, pivot);
         if aug[col][col].abs() < 1e-15 {
             return None;
@@ -4215,12 +4254,7 @@ fn invert_matrix(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
         .collect();
 
     for col in 0..n {
-        let pivot = (col..n).max_by(|&i, &j| {
-            aug[i][col]
-                .abs()
-                .partial_cmp(&aug[j][col].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        let pivot = (col..n).max_by(|&i, &j| aug[i][col].abs().order(&aug[j][col].abs()))?;
         aug.swap(col, pivot);
         if aug[col][col].abs() < 1e-15 {
             return None;
@@ -4246,9 +4280,9 @@ fn invert_matrix(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 // ── K-Means Builtin ─────────────────────────────────────────────────────────
 
 fn builtin_kmeans(args: Vec<Value>) -> Result<Value> {
-    let k = require_int(&args[1], "kmeans")? as usize;
+    let k = bl_core::bio_rows::whole_number(&args[1], "kmeans")?;
     let max_iter = if args.len() >= 3 {
-        require_int(&args[2], "kmeans")? as usize
+        bl_core::bio_rows::whole_number(&args[2], "kmeans")?
     } else {
         100
     };
@@ -4339,18 +4373,10 @@ fn builtin_kmeans(args: Vec<Value>) -> Result<Value> {
 
 // ── Distribution Functions ──────────────────────────────────────────────────
 
-fn opt_float(args: &[Value], idx: usize, default: f64) -> f64 {
-    if idx < args.len() {
-        to_f64(&args[idx]).unwrap_or(default)
-    } else {
-        default
-    }
-}
-
 fn builtin_dnorm(args: Vec<Value>) -> Result<Value> {
     let x = require_num(&args[0], "dnorm")?;
-    let mean = opt_float(&args, 1, 0.0);
-    let sd = opt_float(&args, 2, 1.0);
+    let mean = crate::arguments::number_or(args.get(1), 0.0, "dnorm", "mean")?;
+    let sd = crate::arguments::number_or(args.get(2), 1.0, "dnorm", "sd")?;
     if sd <= 0.0 {
         return Err(BioLangError::type_error(
             "dnorm() sd must be positive",
@@ -4365,8 +4391,8 @@ fn builtin_dnorm(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_pnorm(args: Vec<Value>) -> Result<Value> {
     let x = require_num(&args[0], "pnorm")?;
-    let mean = opt_float(&args, 1, 0.0);
-    let sd = opt_float(&args, 2, 1.0);
+    let mean = crate::arguments::number_or(args.get(1), 0.0, "pnorm", "mean")?;
+    let sd = crate::arguments::number_or(args.get(2), 1.0, "pnorm", "sd")?;
     if sd <= 0.0 {
         return Err(BioLangError::type_error(
             "pnorm() sd must be positive",
@@ -4379,8 +4405,8 @@ fn builtin_pnorm(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_qnorm(args: Vec<Value>) -> Result<Value> {
     let p = require_num(&args[0], "qnorm")?;
-    let mean = opt_float(&args, 1, 0.0);
-    let sd = opt_float(&args, 2, 1.0);
+    let mean = crate::arguments::number_or(args.get(1), 0.0, "qnorm", "mean")?;
+    let sd = crate::arguments::number_or(args.get(2), 1.0, "qnorm", "sd")?;
     if sd <= 0.0 {
         return Err(BioLangError::type_error(
             "qnorm() sd must be positive",
@@ -4434,44 +4460,76 @@ fn builtin_qt(args: Vec<Value>) -> Result<Value> {
     ))
 }
 
+/// A count a discrete distribution is evaluated at; `None` below zero, where
+/// it has no probability.
+fn evaluated_count(value: &Value, func: &str) -> Result<Option<u64>> {
+    Ok(u64::try_from(require_int(value, func)?).ok())
+}
+
+/// The trials and the probability of a binomial distribution.
+fn binomial_shape(args: &[Value], func: &str) -> Result<(u64, f64)> {
+    let n = crate::arguments::whole_u64_or(Some(&args[1]), 0, func, "the number of trials")?;
+    Ok((n, probability_of(&args[2], func)?))
+}
+
+fn probability_of(value: &Value, func: &str) -> Result<f64> {
+    let p = require_num(value, func)?;
+    if (0.0..=1.0).contains(&p) {
+        return Ok(p);
+    }
+    Err(BioLangError::type_error(
+        format!("{func}(): prob must lie between 0 and 1, got {p}"),
+        None,
+    ))
+}
+
+fn poisson_mean(value: &Value, func: &str) -> Result<f64> {
+    let lambda = require_num(value, func)?;
+    if lambda >= 0.0 && lambda.is_finite() {
+        return Ok(lambda);
+    }
+    Err(BioLangError::type_error(
+        format!("{func}(): lambda must be zero or more, got {lambda}"),
+        None,
+    ))
+}
+
 fn builtin_dbinom(args: Vec<Value>) -> Result<Value> {
-    let k = require_int(&args[0], "dbinom")? as u64;
-    let n = require_int(&args[1], "dbinom")? as u64;
-    let p = require_num(&args[2], "dbinom")?;
-    Ok(Value::Float(bl_core::bio_core::stats_ops::binomial_pmf(
-        k, n, p,
-    )))
+    let k = evaluated_count(&args[0], "dbinom")?;
+    let (n, p) = binomial_shape(&args, "dbinom")?;
+    Ok(Value::Float(k.map_or(0.0, |k| {
+        bl_core::bio_core::stats_ops::binomial_pmf(k, n, p)
+    })))
 }
 
 fn builtin_pbinom(args: Vec<Value>) -> Result<Value> {
-    let k = require_int(&args[0], "pbinom")? as u64;
-    let n = require_int(&args[1], "pbinom")? as u64;
-    let p = require_num(&args[2], "pbinom")?;
-    Ok(Value::Float(bl_core::bio_core::stats_ops::binom_cdf(
-        k, n, p,
-    )))
+    let k = evaluated_count(&args[0], "pbinom")?;
+    let (n, p) = binomial_shape(&args, "pbinom")?;
+    Ok(Value::Float(k.map_or(0.0, |k| {
+        bl_core::bio_core::stats_ops::binom_cdf(k, n, p)
+    })))
 }
 
 fn builtin_dpois(args: Vec<Value>) -> Result<Value> {
-    let k = require_int(&args[0], "dpois")? as u64;
-    let lambda = require_num(&args[1], "dpois")?;
-    Ok(Value::Float(
-        bl_core::bio_core::stats_ops::poisson_pmf_exact(k, lambda),
-    ))
+    let k = evaluated_count(&args[0], "dpois")?;
+    let lambda = poisson_mean(&args[1], "dpois")?;
+    Ok(Value::Float(k.map_or(0.0, |k| {
+        bl_core::bio_core::stats_ops::poisson_pmf_exact(k, lambda)
+    })))
 }
 
 fn builtin_ppois(args: Vec<Value>) -> Result<Value> {
-    let k = require_int(&args[0], "ppois")? as u64;
-    let lambda = require_num(&args[1], "ppois")?;
-    Ok(Value::Float(
-        bl_core::bio_core::stats_ops::poisson_cdf_exact(k, lambda),
-    ))
+    let k = evaluated_count(&args[0], "ppois")?;
+    let lambda = poisson_mean(&args[1], "ppois")?;
+    Ok(Value::Float(k.map_or(0.0, |k| {
+        bl_core::bio_core::stats_ops::poisson_cdf_exact(k, lambda)
+    })))
 }
 
 fn builtin_dunif(args: Vec<Value>) -> Result<Value> {
     let x = require_num(&args[0], "dunif")?;
-    let a = opt_float(&args, 1, 0.0);
-    let b = opt_float(&args, 2, 1.0);
+    let a = crate::arguments::number_or(args.get(1), 0.0, "dunif", "a")?;
+    let b = crate::arguments::number_or(args.get(2), 1.0, "dunif", "b")?;
     Ok(Value::Float(bl_core::bio_core::stats_ops::uniform_pdf(
         x, a, b,
     )))
@@ -4479,8 +4537,8 @@ fn builtin_dunif(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_punif(args: Vec<Value>) -> Result<Value> {
     let x = require_num(&args[0], "punif")?;
-    let a = opt_float(&args, 1, 0.0);
-    let b = opt_float(&args, 2, 1.0);
+    let a = crate::arguments::number_or(args.get(1), 0.0, "punif", "a")?;
+    let b = crate::arguments::number_or(args.get(2), 1.0, "punif", "b")?;
     Ok(Value::Float(bl_core::bio_core::stats_ops::uniform_cdf(
         x, a, b,
     )))
@@ -4488,7 +4546,7 @@ fn builtin_punif(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_dexp(args: Vec<Value>) -> Result<Value> {
     let x = require_num(&args[0], "dexp")?;
-    let rate = opt_float(&args, 1, 1.0);
+    let rate = crate::arguments::number_or(args.get(1), 1.0, "dexp", "rate")?;
     Ok(Value::Float(bl_core::bio_core::stats_ops::exponential_pdf(
         x, rate,
     )))
@@ -4496,7 +4554,7 @@ fn builtin_dexp(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_pexp(args: Vec<Value>) -> Result<Value> {
     let x = require_num(&args[0], "pexp")?;
-    let rate = opt_float(&args, 1, 1.0);
+    let rate = crate::arguments::number_or(args.get(1), 1.0, "pexp", "rate")?;
     Ok(Value::Float(bl_core::bio_core::stats_ops::exponential_cdf(
         x, rate,
     )))
@@ -4505,9 +4563,9 @@ fn builtin_pexp(args: Vec<Value>) -> Result<Value> {
 // ── Random Variate Generators ───────────────────────────────────────────────
 
 fn builtin_rnorm(args: Vec<Value>) -> Result<Value> {
-    let n = require_int(&args[0], "rnorm")? as usize;
-    let mean = opt_float(&args, 1, 0.0);
-    let sd = opt_float(&args, 2, 1.0);
+    let n = crate::arguments::draws(&args[0], "rnorm")?;
+    let mean = crate::arguments::number_or(args.get(1), 0.0, "rnorm", "mean")?;
+    let sd = crate::arguments::number_or(args.get(2), 1.0, "rnorm", "sd")?;
     if sd <= 0.0 {
         return Err(BioLangError::type_error(
             "rnorm() sd must be positive",
@@ -4525,12 +4583,22 @@ fn builtin_rnorm(args: Vec<Value>) -> Result<Value> {
     Ok(Value::List((result).into()))
 }
 
+/// The most trials, or the largest mean, drawn one event at a time.
+const DRAW_EACH_LIMIT: u64 = 1_000_000;
+
 fn builtin_rbinom(args: Vec<Value>) -> Result<Value> {
-    let n = require_int(&args[0], "rbinom")? as usize;
-    let trials = require_int(&args[1], "rbinom")? as usize;
-    let p = require_num(&args[2], "rbinom")?;
+    let n = crate::arguments::draws(&args[0], "rbinom")?;
+    let (trials, p) = binomial_shape(&args, "rbinom")?;
     let mut result = Vec::with_capacity(n);
     for _ in 0..n {
+        // One draw placed on the distribution, where a draw for every trial
+        // would take too long.
+        if trials > DRAW_EACH_LIMIT {
+            let cdf = |k: u64| bl_core::bio_core::stats_ops::binom_cdf(k, trials, p);
+            let k = crate::stats_extra::smallest_count(xorshift_f64(), Some(trials), cdf);
+            result.push(Value::Int(k as i64));
+            continue;
+        }
         let mut successes = 0i64;
         for _ in 0..trials {
             if xorshift_f64() < p {
@@ -4543,19 +4611,18 @@ fn builtin_rbinom(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_rpois(args: Vec<Value>) -> Result<Value> {
-    let n = require_int(&args[0], "rpois")? as usize;
-    let lambda = require_num(&args[1], "rpois")?;
-    if lambda < 0.0 {
-        return Err(BioLangError::runtime(
-            ErrorKind::TypeError,
-            "rpois() lambda must be non-negative",
-            None,
-        ));
-    }
+    let n = crate::arguments::draws(&args[0], "rpois")?;
+    let lambda = poisson_mean(&args[1], "rpois")?;
     let mut result = Vec::with_capacity(n);
     for _ in 0..n {
         if lambda == 0.0 {
             result.push(Value::Int(0));
+            continue;
+        }
+        if lambda > DRAW_EACH_LIMIT as f64 {
+            let cdf = |k: u64| bl_core::bio_core::stats_ops::poisson_cdf_exact(k, lambda);
+            let k = crate::stats_extra::smallest_count(xorshift_f64(), None, cdf);
+            result.push(Value::Int(k as i64));
             continue;
         }
         // Log-space Knuth algorithm: equivalent to the product-of-uniforms approach but
@@ -4575,9 +4642,71 @@ fn builtin_rpois(args: Vec<Value>) -> Result<Value> {
     Ok(Value::List((result).into()))
 }
 
-// Thread-local xorshift64 PRNG state, accessible by set_seed().
+/// Where a run of random numbers is: the xorshift64 state, the seed it began
+/// with, and how many runs of their own it has given to other work.
+#[derive(Clone, Copy)]
+pub(crate) struct Random {
+    state: u64,
+    seed: u64,
+    given: u64,
+}
+
+// The run in force on this thread, set by set_seed().
 thread_local! {
-    static XORSHIFT_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0x12345678_9abcdef0) };
+    static RANDOM: std::cell::Cell<Random> = const {
+        std::cell::Cell::new(Random { state: 0x12345678_9abcdef0, seed: 0, given: 0 })
+    };
+}
+
+const GOLDEN: u64 = 0x9E3779B97F4A7C15;
+
+/// splitmix64: neighbouring numbers give results that have nothing in common.
+fn mixed(n: u64) -> u64 {
+    let mut s = n.wrapping_add(GOLDEN);
+    s = (s ^ (s >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    s = (s ^ (s >> 27)).wrapping_mul(0x94D049BB133111EB);
+    s ^ (s >> 31)
+}
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        Random {
+            state: mixed(seed).max(1), // xorshift must not be zero
+            seed,
+            given: 0,
+        }
+    }
+
+    /// A run for work that goes on beside this thread's. It follows from the
+    /// seed and from how many were given before, and leaves the numbers this
+    /// thread will draw as they are.
+    pub(crate) fn for_other_work() -> Self {
+        RANDOM.with(|random| {
+            let mut here = random.get();
+            let seed =
+                mixed(here.seed ^ 0x5851F42D4C957F2D).wrapping_add(here.given.wrapping_mul(GOLDEN));
+            here.given += 1;
+            random.set(here);
+            Random::new(mixed(seed))
+        })
+    }
+
+    /// The run for item `n` of some work, whichever thread does it.
+    pub(crate) fn for_item(self, n: usize) -> Self {
+        Random::new(mixed(self.seed).wrapping_add((n as u64).wrapping_mul(GOLDEN)))
+    }
+
+    pub(crate) fn install(self) {
+        RANDOM.with(|random| random.set(self));
+    }
+
+    /// Does `work` with this run in force, and keeps how far it came.
+    pub(crate) fn during<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let before = RANDOM.with(|random| random.replace(*self));
+        let result = work();
+        *self = RANDOM.with(|random| random.replace(before));
+        result
+    }
 }
 
 /// Thread-local xorshift64 PRNG (same as used in random() builtin).
@@ -4587,12 +4716,14 @@ fn xorshift_f64() -> f64 {
 }
 
 pub(crate) fn xorshift_next_u64() -> u64 {
-    XORSHIFT_STATE.with(|s| {
-        let mut x = s.get();
+    RANDOM.with(|random| {
+        let mut here = random.get();
+        let mut x = here.state;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        s.set(x);
+        here.state = x;
+        random.set(here);
         x
     })
 }
@@ -4607,16 +4738,7 @@ fn builtin_set_seed(args: Vec<Value>) -> Result<Value> {
 /// Seed the runtime PRNG from a host integration such as `bl run --seed`.
 /// This uses exactly the same stream as the public `set_seed()` builtin.
 pub fn set_random_seed(seed: u64) {
-    // Mix the seed through splitmix64 to avoid bad initial states
-    let mut s = seed;
-    s = s.wrapping_add(0x9E3779B97F4A7C15);
-    s = (s ^ (s >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    s = (s ^ (s >> 27)).wrapping_mul(0x94D049BB133111EB);
-    s ^= s >> 31;
-    if s == 0 {
-        s = 1;
-    } // xorshift must not be zero
-    XORSHIFT_STATE.with(|state| state.set(s));
+    Random::new(seed).install();
 }
 
 /// power_t_test(effect_size, alpha?, power?, options?) — required sample size per group.
@@ -4626,8 +4748,8 @@ pub fn set_random_seed(seed: u64) {
 /// earlier large-sample approximation.
 fn builtin_power_t_test(args: Vec<Value>) -> Result<Value> {
     let d = require_num(&args[0], "power_t_test")?;
-    let alpha = opt_float(&args, 1, 0.05);
-    let power = opt_float(&args, 2, 0.80);
+    let alpha = crate::arguments::number_or(args.get(1), 0.05, "power_t_test", "alpha")?;
+    let power = crate::arguments::number_or(args.get(2), 0.80, "power_t_test", "power")?;
 
     if d <= 0.0 {
         return Err(BioLangError::type_error(
@@ -5606,15 +5728,7 @@ fn builtin_pca(args: Vec<Value>) -> Result<Value> {
         ));
     }
 
-    let n_components_arg = if args.len() > 1 {
-        match &args[1] {
-            Value::Int(n) => *n as usize,
-            Value::Float(f) => *f as usize,
-            _ => 50,
-        }
-    } else {
-        50
-    };
+    let n_components_arg = crate::arguments::whole_or(args.get(1), 50, "pca", "n_components")?;
     let n_components = n_components_arg.min(n_features).min(n_samples);
 
     // Compute column means and center the matrix
@@ -5981,7 +6095,7 @@ fn log_rank_groups(times: &[f64], events: &[bool], labels: &[String]) -> Result<
 
 fn builtin_log_rank_test(args: Vec<Value>) -> Result<Value> {
     if args.len() == 3 {
-        let times = require_num_list(&args[0], "log_rank_test")?;
+        let times = require_known_list(&args[0], "log_rank_test")?;
         let events = log_rank_events(&args[1])?;
         let Value::List(groups) = &args[2] else {
             return Err(BioLangError::type_error(
@@ -5996,9 +6110,9 @@ fn builtin_log_rank_test(args: Vec<Value>) -> Result<Value> {
         return log_rank_groups(&times, &events, &labels);
     }
 
-    let first_times = require_num_list(&args[0], "log_rank_test")?;
+    let first_times = require_known_list(&args[0], "log_rank_test")?;
     let first_events = log_rank_events(&args[1])?;
-    let second_times = require_num_list(&args[2], "log_rank_test")?;
+    let second_times = require_known_list(&args[2], "log_rank_test")?;
     let second_events = log_rank_events(&args[3])?;
     let second_count = second_events.len();
     let mut times = first_times;
@@ -6043,6 +6157,7 @@ fn builtin_quantile_norm(args: Vec<Value>) -> Result<Value> {
         }
     };
 
+    bl_core::bio_rows::same_width(&matrix, "quantile_norm")?;
     if matrix.is_empty() {
         return Ok(Value::List((vec![]).into()));
     }
@@ -6065,7 +6180,7 @@ fn builtin_quantile_norm(args: Vec<Value>) -> Result<Value> {
 
     for j in 0..n_cols {
         let mut col: Vec<(f64, usize)> = (0..n_rows).map(|i| (matrix[i][j], i)).collect();
-        col.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        col.sort_by(|a, b| a.0.order(&b.0));
         let sorted_vals: Vec<f64> = col.iter().map(|(v, _)| *v).collect();
         sorted_cols.push(sorted_vals);
 
@@ -6141,6 +6256,8 @@ fn builtin_batch_correct(args: Vec<Value>) -> Result<Value> {
         }
     };
 
+    bl_core::bio_rows::same_width(&matrix, "batch_correct")?;
+
     // Extract batch labels as strings
     let batches: Vec<String> = match &args[1] {
         Value::List(items) => items.iter().map(|v| format!("{v}")).collect(),
@@ -6207,17 +6324,9 @@ fn builtin_batch_correct(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_bootstrap(args: Vec<Value>) -> Result<Value> {
-    let data = require_num_list(&args[0], "bootstrap")?;
+    let data = require_known_list(&args[0], "bootstrap")?;
     let statistic = require_str(&args[1], "bootstrap")?;
-    let n_samples = if args.len() > 2 {
-        match &args[2] {
-            Value::Int(n) => *n as usize,
-            Value::Float(f) => *f as usize,
-            _ => 1000,
-        }
-    } else {
-        1000
-    };
+    let n_samples = crate::arguments::whole_or(args.get(2), 1000, "bootstrap", "n_samples")?;
 
     let n = data.len();
     if n == 0 {
@@ -6234,7 +6343,7 @@ fn builtin_bootstrap(args: Vec<Value>) -> Result<Value> {
             "mean" => Ok(vals.iter().sum::<f64>() / vals.len() as f64),
             "median" => {
                 let mut v = vals.to_vec();
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                v.sort_by(|a, b| a.order(b));
                 let mid = v.len() / 2;
                 Ok(if v.len().is_multiple_of(2) { (v[mid - 1] + v[mid]) / 2.0 } else { v[mid] })
             }
@@ -6280,7 +6389,7 @@ fn builtin_bootstrap(args: Vec<Value>) -> Result<Value> {
     };
 
     let mut sorted_est = estimates.clone();
-    sorted_est.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted_est.sort_by(|a, b| a.order(b));
     let ci_lower = sorted_est[(0.025 * n_samples as f64) as usize];
     let ci_upper = sorted_est[((0.975 * n_samples as f64) as usize).min(n_samples - 1)];
 
@@ -6305,18 +6414,10 @@ fn builtin_bootstrap(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_permutation_test(args: Vec<Value>) -> Result<Value> {
-    let a = require_num_list(&args[0], "permutation_test")?;
-    let b = require_num_list(&args[1], "permutation_test")?;
+    let a = require_known_list(&args[0], "permutation_test")?;
+    let b = require_known_list(&args[1], "permutation_test")?;
     let statistic = require_str(&args[2], "permutation_test")?;
-    let n_perms = if args.len() > 3 {
-        match &args[3] {
-            Value::Int(n) => *n as usize,
-            Value::Float(f) => *f as usize,
-            _ => 10000,
-        }
-    } else {
-        10000
-    };
+    let n_perms = crate::arguments::whole_or(args.get(3), 10000, "permutation_test", "n_perms")?;
 
     let na = a.len();
     let nb = b.len();
@@ -6339,8 +6440,8 @@ fn builtin_permutation_test(args: Vec<Value>) -> Result<Value> {
             "median_diff" => {
                 let mut sa = va.to_vec();
                 let mut sb = vb.to_vec();
-                sa.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-                sb.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                sa.sort_by(|x, y| x.order(y));
+                sb.sort_by(|x, y| x.order(y));
                 let med = |v: &[f64]| -> f64 {
                     let m = v.len() / 2;
                     if v.len().is_multiple_of(2) { (v[m-1] + v[m]) / 2.0 } else { v[m] }
@@ -6350,7 +6451,7 @@ fn builtin_permutation_test(args: Vec<Value>) -> Result<Value> {
             "ks" => {
                 // KS statistic: max |F_a(x) - F_b(x)|
                 let mut combined: Vec<f64> = va.iter().chain(vb.iter()).copied().collect();
-                combined.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                combined.sort_by(|x, y| x.order(y));
                 combined.dedup_by(|x, y| (*x - *y).abs() < 1e-15);
                 let mut max_d = 0.0f64;
                 for &t in &combined {
@@ -6839,6 +6940,9 @@ fn builtin_factorial(args: Vec<Value>) -> Result<Value> {
     // low digits — but an exact answer is worth keeping while one is available.
     if n <= FACTORIAL_INT_LIMIT {
         Ok(Value::Int((1..=n).product()))
+    } else if n > 170 {
+        // 171! is past the largest number a Float holds.
+        Ok(Value::Float(f64::INFINITY))
     } else {
         Ok(Value::Float((1..=n).map(|i| i as f64).product()))
     }
@@ -6884,8 +6988,16 @@ fn builtin_choose(args: Vec<Value>) -> Result<Value> {
         // ln C(n,k) = ln n! - ln k! - ln (n-k)!, summed rather than multiplied
         // so nothing overflows on the way. Loses the low digits, which is the
         // best available answer once the value exceeds i128.
-        let ln_factorial = |m: i64| -> f64 { (2..=m).map(|v| (v as f64).ln()).sum() };
-        let ln_choose = ln_factorial(n) - ln_factorial(k) - ln_factorial(n - k);
+        let ln_factorial = |m: i64| bl_core::bio_core::stats_ops::ln_gamma(m as f64 + 1.0);
+        // For a small k next to a large n the factorials of n are nearly equal
+        // and their difference has no digits left, so multiply in logs.
+        let ln_choose = if k <= 100_000 {
+            (0..k)
+                .map(|i| ((n - i) as f64).ln() - ((i + 1) as f64).ln())
+                .sum()
+        } else {
+            ln_factorial(n) - ln_factorial(k) - ln_factorial(n - k)
+        };
         return Ok(Value::Float(ln_choose.exp()));
     }
 

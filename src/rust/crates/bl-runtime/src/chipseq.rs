@@ -71,14 +71,6 @@ fn to_i64(v: &Value) -> i64 {
     }
 }
 
-fn to_f64(v: &Value) -> f64 {
-    match v {
-        Value::Float(f) => *f,
-        Value::Int(n) => *n as f64,
-        _ => 0.0,
-    }
-}
-
 /// Extract peaks as (chrom, start, end) from a Table.
 fn extract_peaks(table: &Table, func: &str) -> Result<Vec<(String, i64, i64)>> {
     let chrom_col = col_index(table, "chrom", func)?;
@@ -89,10 +81,7 @@ fn extract_peaks(table: &Table, func: &str) -> Result<Vec<(String, i64, i64)>> {
         .rows
         .iter()
         .map(|row| {
-            let chrom = match &row[chrom_col] {
-                Value::Str(s) => s.clone(),
-                _ => String::new(),
-            };
+            let chrom = row[chrom_col].as_name().unwrap_or_default().into_owned();
             let start = to_i64(&row[start_col]);
             let end = to_i64(&row[end_col]);
             (chrom, start, end)
@@ -162,14 +151,7 @@ fn builtin_consensus_peaks(args: Vec<Value>) -> Result<Value> {
         }
     };
 
-    let min_overlap = if args.len() > 1 {
-        match &args[1] {
-            Value::Int(n) => *n as usize,
-            _ => 2,
-        }
-    } else {
-        2
-    };
+    let min_overlap = crate::arguments::whole_or(args.get(1), 2, "consensus_peaks", "min_overlap")?;
 
     let n_samples = tables.len();
 
@@ -266,7 +248,10 @@ fn builtin_frip_score(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_tss_enrichment(args: Vec<Value>) -> Result<Value> {
     let signal = match &args[0] {
-        Value::List(l) => l.iter().map(to_f64).collect::<Vec<_>>(),
+        Value::List(l) => l
+            .iter()
+            .map(|v| bl_core::bio_rows::known_number(v, "tss_enrichment"))
+            .collect::<Result<Vec<_>>>()?,
         _ => {
             return Err(BioLangError::type_error(
                 "tss_enrichment() signal_values must be List",
@@ -337,10 +322,7 @@ fn builtin_peak_annotation(args: Vec<Value>) -> Result<Value> {
         .into_rows()
         .into_iter()
         .map(|mut peak_row| {
-            let chrom = match &peak_row[peak_chrom_col] {
-                Value::Str(s) => s.clone(),
-                _ => String::new(),
-            };
+            let chrom = peak_row[peak_chrom_col].as_name().unwrap_or_default();
             let peak_mid =
                 (to_i64(&peak_row[peak_start_col]) + to_i64(&peak_row[peak_end_col])) / 2;
 
@@ -348,21 +330,16 @@ fn builtin_peak_annotation(args: Vec<Value>) -> Result<Value> {
             let mut min_dist = i64::MAX;
 
             for gene_row in genes_table.rows.iter() {
-                let gc = match &gene_row[gene_chrom_col] {
-                    Value::Str(s) => s.as_str(),
-                    _ => "",
-                };
-                if gc != chrom {
+                if gene_row[gene_chrom_col].as_name().unwrap_or_default() != chrom {
                     continue;
                 }
                 let tss = to_i64(&gene_row[gene_tss_col]);
                 let dist = (peak_mid - tss).abs();
                 if dist < min_dist {
                     min_dist = dist;
-                    nearest_gene = match &gene_row[gene_name_col] {
-                        Value::Str(s) => s.clone(),
-                        _ => String::from("."),
-                    };
+                    nearest_gene = gene_row[gene_name_col]
+                        .as_name()
+                        .map_or(".".into(), |name| name.into_owned());
                 }
             }
 

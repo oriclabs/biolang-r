@@ -3,7 +3,9 @@
 //! Functions: parse_salmon, parse_featurecounts, size_factors,
 //! filter_low_counts, tpm_matrix, sample_correlation.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
+use bl_core::line_reader::{columns as columns_of, number, whole, Line, LineReader};
 use bl_core::value::{Arity, Table, Value};
 
 // ── Registry ─────────────────────────────────────────────────────────
@@ -102,7 +104,7 @@ fn median(vals: &mut Vec<f64>) -> f64 {
     if vals.is_empty() {
         return 1.0;
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    vals.sort_by(|a, b| a.order(b));
     let n = vals.len();
     if n.is_multiple_of(2) {
         (vals[n / 2 - 1] + vals[n / 2]) / 2.0
@@ -118,6 +120,9 @@ fn median(vals: &mut Vec<f64>) -> f64 {
 fn count_columns(table: &Table) -> Vec<usize> {
     (0..table.columns.len())
         .filter(|&c| {
+            if bl_core::bio_rows::names_identifiers(&table.columns[c]) {
+                return false;
+            }
             let mut numbers = 0;
             for row in table.rows.iter() {
                 match row.get(c) {
@@ -152,24 +157,20 @@ fn builtin_parse_salmon(args: Vec<Value>) -> Result<Value> {
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
 
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("Name") || line.starts_with('#') {
-            continue;
+    let rows = LineReader::of_text(text, "parse_salmon").all(|line| {
+        if line.trim().is_empty() || line.starts_with("Name\t") || line.starts_with('#') {
+            return Ok(Line::Skip);
         }
-        let f: Vec<&str> = line.splitn(5, '\t').collect();
-        if f.len() < 5 {
-            continue;
-        }
-        rows.push(vec![
-            Value::Str(f[0].to_string()),
-            Value::Int(f[1].parse().unwrap_or(0)),
-            Value::Float(f[2].parse().unwrap_or(0.0)),
-            Value::Float(f[3].parse().unwrap_or(0.0)),
-            Value::Float(f[4].parse().unwrap_or(0.0)),
-        ]);
-    }
+        let [name, length, effective, tpm, reads] = columns_of(line, 5, "a Salmon table")?;
+        // A gene's length, in quant.genes.sf, is a mean and has a fraction.
+        Ok(Line::Record(vec![
+            Value::Str(name.to_string()),
+            number(length, "length")?,
+            Value::Float(whole(effective, "effective length")?),
+            Value::Float(whole(tpm, "TPM")?),
+            Value::Float(whole(reads, "number of reads")?),
+        ]))
+    })?;
     Ok(Value::Table(Table::new(columns, rows)))
 }
 
@@ -177,41 +178,33 @@ fn builtin_parse_salmon(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_parse_featurecounts(args: Vec<Value>) -> Result<Value> {
     let text = require_str(&args[0], "parse_featurecounts")?;
-    let mut header_line: Option<Vec<String>> = None;
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    let mut columns: Option<Vec<String>> = None;
+    let rows = LineReader::of_text(text, "parse_featurecounts").all(|line| {
+        if line.trim().is_empty() || line.starts_with('#') {
+            return Ok(Line::Skip);
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        if header_line.is_none() {
-            // First non-comment line is header: Geneid Chr Start End Strand Length sample...
-            header_line = Some(fields.iter().map(|s| s.to_string()).collect());
-            continue;
+        // The header: Geneid Chr Start End Strand Length, then the samples.
+        let Some(columns) = &columns else {
+            let names = std::iter::once("gene_id").chain(fields.into_iter().skip(6));
+            columns = Some(names.map(String::from).collect());
+            return Ok(Line::Skip);
+        };
+        if fields.len() != columns.len() + 5 {
+            return Err(format!(
+                "it has {} columns, and the header has {}. The text may be cut short",
+                fields.len(),
+                columns.len() + 5
+            ));
         }
-        if fields.len() < 7 {
-            continue;
-        }
-        // gene_id is field[0], counts start at field[6]
         let mut row = vec![Value::Str(fields[0].to_string())];
-        for &c in &fields[6..] {
-            row.push(Value::Int(c.parse().unwrap_or(0)));
+        // With --fraction the counts have fractions.
+        for (text, sample) in fields[6..].iter().zip(&columns[1..]) {
+            row.push(number(text, &format!("count of {sample}"))?);
         }
-        rows.push(row);
-    }
-
-    let columns = if let Some(ref h) = header_line {
-        let mut cols = vec!["gene_id".to_string()];
-        for s in h.iter().skip(6) {
-            cols.push(s.clone());
-        }
-        cols
-    } else {
-        vec!["gene_id".to_string()]
-    };
-
+        Ok(Line::Record(row))
+    })?;
+    let columns = columns.unwrap_or_else(|| vec!["gene_id".to_string()]);
     Ok(Value::Table(Table::new(columns, rows)))
 }
 
@@ -231,8 +224,13 @@ fn builtin_size_factors(args: Vec<Value>) -> Result<Value> {
     let mat: Vec<Vec<f64>> = table
         .rows
         .iter()
-        .map(|row| samples.iter().map(|&c| to_f64(&row[c])).collect())
-        .collect();
+        .map(|row| {
+            samples
+                .iter()
+                .map(|&c| bl_core::bio_rows::known_number(&row[c], "size_factors"))
+                .collect()
+        })
+        .collect::<Result<_>>()?;
 
     // For each gene, compute geometric mean across samples (skip if any zero)
     let geomeans: Vec<Option<f64>> = (0..n_genes)
@@ -264,30 +262,21 @@ fn builtin_size_factors(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_filter_low_counts(args: Vec<Value>) -> Result<Value> {
     let table = require_table(&args[0], "filter_low_counts")?.clone();
-    let min_count = if args.len() > 1 {
-        match &args[1] {
-            Value::Int(n) => *n,
-            Value::Float(f) => *f as i64,
-            _ => 10,
-        }
-    } else {
-        10
-    };
-    let min_samples = if args.len() > 2 {
-        match &args[2] {
-            Value::Int(n) => *n as usize,
-            _ => 2,
-        }
-    } else {
-        2
-    };
+    let min_count =
+        crate::arguments::number_or(args.get(1), 10.0, "filter_low_counts", "min_count")?;
+    let min_samples =
+        crate::arguments::whole_or(args.get(2), 2, "filter_low_counts", "min_samples")?;
 
+    let samples = count_columns(&table);
     let columns = table.columns.clone();
     let rows = table
         .into_rows()
         .into_iter()
         .filter(|row| {
-            let passing = row.iter().filter(|v| to_f64(v) >= min_count as f64).count();
+            let passing = samples
+                .iter()
+                .filter(|&&c| to_f64(&row[c]) >= min_count)
+                .count();
             passing >= min_samples
         })
         .collect();
@@ -300,7 +289,17 @@ fn builtin_filter_low_counts(args: Vec<Value>) -> Result<Value> {
 fn builtin_tpm_matrix(args: Vec<Value>) -> Result<Value> {
     let table = require_table(&args[0], "tpm_matrix")?;
     let lengths = match &args[1] {
-        Value::List(l) => l.iter().map(|v| to_f64(v).max(1.0)).collect::<Vec<_>>(),
+        Value::List(l) => l
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match to_f64(v) {
+                length if length > 0.0 && length.is_finite() => Ok(length),
+                _ => Err(BioLangError::type_error(
+                    format!("tpm_matrix() gene {} has no length, got {v}", i + 1),
+                    None,
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?,
         _ => {
             return Err(BioLangError::type_error(
                 "tpm_matrix() lengths must be List",
@@ -331,10 +330,12 @@ fn builtin_tpm_matrix(args: Vec<Value>) -> Result<Value> {
             let len_kb = lengths[g] / 1000.0;
             samples
                 .iter()
-                .map(|&c| to_f64(&table.rows[g][c]) / len_kb)
+                .map(|&c| {
+                    Ok(bl_core::bio_rows::known_number(&table.rows[g][c], "tpm_matrix")? / len_kb)
+                })
                 .collect()
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // Per sample sum of RPK, then scale to TPM
     let tpm_rows: Vec<Vec<Value>> = {
@@ -373,10 +374,14 @@ fn builtin_sample_correlation(args: Vec<Value>) -> Result<Value> {
         .iter()
         .map(|&c| {
             (0..n_genes)
-                .map(|g| (to_f64(&table.rows[g][c]) + 1.0).ln())
+                .map(|g| {
+                    let count =
+                        bl_core::bio_rows::known_number(&table.rows[g][c], "sample_correlation")?;
+                    Ok((count + 1.0).ln())
+                })
                 .collect()
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // A square table labelled by the samples' own names, the row's name first.
     let names: Vec<String> = samples.iter().map(|&c| table.columns[c].clone()).collect();

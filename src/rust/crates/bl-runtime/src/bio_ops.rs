@@ -173,12 +173,8 @@ fn builtin_neighbor_joining(args: Vec<Value>) -> Result<Value> {
                     Value::List(inner) => {
                         let row: Vec<f64> = inner
                             .iter()
-                            .map(|v| match v {
-                                Value::Float(f) => *f,
-                                Value::Int(n) => *n as f64,
-                                _ => 0.0,
-                            })
-                            .collect();
+                            .map(|v| bl_core::bio_rows::known_number(v, "neighbor_joining"))
+                            .collect::<Result<_>>()?;
                         dists.push(row);
                     }
                     _ => return Err(BioLangError::type_error(
@@ -401,7 +397,7 @@ fn builtin_to_newick(args: Vec<Value>) -> Result<Value> {
     ))
 }
 
-fn matrix_from_value(val: &Value) -> Result<Vec<Vec<f64>>> {
+fn matrix_from_value(val: &Value, func: &str) -> Result<Vec<Vec<f64>>> {
     match val {
         Value::Matrix(m) => {
             let mut rows = Vec::with_capacity(m.nrow);
@@ -417,12 +413,8 @@ fn matrix_from_value(val: &Value) -> Result<Vec<Vec<f64>>> {
                     Value::List(inner) => {
                         let row: Vec<f64> = inner
                             .iter()
-                            .map(|v| match v {
-                                Value::Float(f) => *f,
-                                Value::Int(n) => *n as f64,
-                                _ => 0.0,
-                            })
-                            .collect();
+                            .map(|v| bl_core::bio_rows::known_number(v, func))
+                            .collect::<Result<_>>()?;
                         rows.push(row);
                     }
                     _ => {
@@ -442,30 +434,30 @@ fn matrix_from_value(val: &Value) -> Result<Vec<Vec<f64>>> {
     }
 }
 
-fn extract_record_float(args: &[Value], idx: usize, key: &str, default: f64) -> f64 {
-    if args.len() > idx {
-        if let Value::Record(map) = &args[idx] {
-            if let Some(v) = map.get(key) {
-                return match v {
-                    Value::Float(f) => *f,
-                    Value::Int(n) => *n as f64,
-                    _ => default,
-                };
-            }
-        }
+fn extract_record_float(
+    args: &[Value],
+    idx: usize,
+    key: &str,
+    default: f64,
+    func: &str,
+) -> Result<f64> {
+    match args.get(idx) {
+        Some(Value::Record(map)) => crate::arguments::number_or(map.get(key), default, func, key),
+        _ => Ok(default),
     }
-    default
 }
 
-fn extract_record_usize(args: &[Value], idx: usize, key: &str, default: usize) -> usize {
-    if args.len() > idx {
-        if let Value::Record(map) = &args[idx] {
-            if let Some(Value::Int(n)) = map.get(key) {
-                return *n as usize;
-            }
-        }
+fn extract_record_usize(
+    args: &[Value],
+    idx: usize,
+    key: &str,
+    default: usize,
+    func: &str,
+) -> Result<usize> {
+    match args.get(idx) {
+        Some(Value::Record(map)) => crate::arguments::whole_or(map.get(key), default, func, key),
+        _ => Ok(default),
     }
-    default
 }
 
 fn extract_record_string(args: &[Value], idx: usize, key: &str, default: &str) -> String {
@@ -478,7 +470,7 @@ fn extract_record_string(args: &[Value], idx: usize, key: &str, default: &str) -
 }
 
 fn builtin_umap(args: Vec<Value>) -> Result<Value> {
-    let data = matrix_from_value(&args[0])?;
+    let data = matrix_from_value(&args[0], "umap")?;
     let n_components = match &args[1] {
         Value::Int(n) => *n as usize,
         other => {
@@ -488,12 +480,17 @@ fn builtin_umap(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let n_neighbors = extract_record_usize(&args, 2, "n_neighbors", 15);
-    let n_epochs = extract_record_usize(&args, 2, "n_epochs", 200);
-    let min_dist = extract_record_float(&args, 2, "min_dist", 0.1);
-    let spread = extract_record_float(&args, 2, "spread", 1.0);
-    let seed = extract_record_usize(&args, 2, "seed", 42) as u64;
-    let negative_sample_rate = extract_record_usize(&args, 2, "negative_sample_rate", 5);
+    let n_neighbors = extract_record_usize(&args, 2, "n_neighbors", 15, "umap")?;
+    let n_epochs = extract_record_usize(&args, 2, "n_epochs", 200, "umap")?;
+    let min_dist = extract_record_float(&args, 2, "min_dist", 0.1, "umap")?;
+    let spread = extract_record_float(&args, 2, "spread", 1.0, "umap")?;
+    let seed = match args.get(2) {
+        Some(Value::Record(map)) => {
+            crate::arguments::whole_u64_or(map.get("seed"), 42, "umap", "seed")?
+        }
+        _ => 42,
+    };
+    let negative_sample_rate = extract_record_usize(&args, 2, "negative_sample_rate", 5, "umap")?;
     let metric = extract_record_string(&args, 2, "metric", "euclidean");
 
     let embeddings = bl_core::bio_core::dimreduce_ops::umap_configured(
@@ -517,7 +514,7 @@ fn builtin_umap(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_tsne(args: Vec<Value>) -> Result<Value> {
-    let data = matrix_from_value(&args[0])?;
+    let data = matrix_from_value(&args[0], "tsne")?;
     let n_components = match &args[1] {
         Value::Int(n) => *n as usize,
         other => {
@@ -527,9 +524,9 @@ fn builtin_tsne(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let perplexity = extract_record_float(&args, 2, "perplexity", 30.0);
-    let n_iter = extract_record_usize(&args, 2, "n_iter", 1000);
-    let learning_rate = extract_record_float(&args, 2, "learning_rate", 200.0);
+    let perplexity = extract_record_float(&args, 2, "perplexity", 30.0, "tsne")?;
+    let n_iter = extract_record_usize(&args, 2, "n_iter", 1000, "tsne")?;
+    let learning_rate = extract_record_float(&args, 2, "learning_rate", 200.0, "tsne")?;
 
     let embeddings = bl_core::bio_core::dimreduce_ops::tsne(
         &data,
@@ -548,16 +545,19 @@ fn builtin_tsne(args: Vec<Value>) -> Result<Value> {
 }
 
 fn builtin_leiden(args: Vec<Value>) -> Result<Value> {
-    let adj = matrix_from_value(&args[0])?;
-    let resolution = if args.len() > 1 {
-        match &args[1] {
-            Value::Float(f) => *f,
-            Value::Int(n) => *n as f64,
-            _ => 1.0,
-        }
-    } else {
-        1.0
-    };
+    let adj = matrix_from_value(&args[0], "leiden")?;
+    bl_core::bio_rows::same_width(&adj, "leiden")?;
+    if adj.first().is_some_and(|row| row.len() != adj.len()) {
+        return Err(BioLangError::type_error(
+            format!(
+                "leiden(): an adjacency matrix is square, got {} rows and {} columns",
+                adj.len(),
+                adj[0].len()
+            ),
+            None,
+        ));
+    }
+    let resolution = crate::arguments::number_or(args.get(1), 1.0, "leiden", "resolution")?;
 
     let clusters = bl_core::bio_core::cluster_ops::leiden(&adj, resolution);
     Ok(Value::List(
@@ -584,8 +584,13 @@ fn builtin_diff_expr(args: Vec<Value>) -> Result<Value> {
                 })
                 .collect();
             let name_column = match text_columns.as_slice() {
-                // No text at all: the first column is a numeric gene id.
-                [] => 0,
+                // No text at all: the genes are numbers, in the column named
+                // for them or else in the first.
+                [] => t
+                    .columns
+                    .iter()
+                    .position(|name| bl_core::bio_rows::names_identifiers(name))
+                    .unwrap_or(0),
                 [only] => *only,
                 several => {
                     let names: Vec<&str> = several.iter().map(|&c| t.columns[c].as_str()).collect();
@@ -655,6 +660,8 @@ fn builtin_diff_expr(args: Vec<Value>) -> Result<Value> {
             .iter()
             .map(|v| match v {
                 Value::Int(n @ (0 | 1)) => Ok(*n as usize),
+                // Labels from R and from CSV columns are often Floats.
+                Value::Float(x) if *x == 0.0 || *x == 1.0 => Ok(*x as usize),
                 Value::Int(n) => Err(BioLangError::type_error(
                     format!("diff_expr() compares two groups, labelled 0 and 1; got {n}"),
                     None,

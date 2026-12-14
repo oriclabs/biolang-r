@@ -9,6 +9,7 @@
 //! documented fourth argument was therefore rejected before any code that could
 //! have used it ran. They are gone; `stats.rs` owns all three.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
 use bl_core::value::{Arity, Table, Value};
 
@@ -77,16 +78,6 @@ fn require_float_list(val: &Value, func: &str) -> Result<Vec<f64>> {
     }
 }
 
-fn require_int(val: &Value, func: &str) -> Result<i64> {
-    match val {
-        Value::Int(n) => Ok(*n),
-        _ => Err(BioLangError::type_error(
-            format!("{func}() requires Int"),
-            None,
-        )),
-    }
-}
-
 fn require_float(val: &Value, func: &str) -> Result<f64> {
     to_f64(val).ok_or_else(|| BioLangError::type_error(format!("{func}() requires a number"), None))
 }
@@ -129,7 +120,7 @@ fn vec_median(v: &mut Vec<f64>) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(|a, b| a.order(b));
     let n = v.len();
     if n.is_multiple_of(2) {
         (v[n / 2 - 1] + v[n / 2]) / 2.0
@@ -149,7 +140,7 @@ fn builtin_bh_adjust(args: Vec<Value>) -> Result<Value> {
 
     // Pair (p-value, original index), sort ascending
     let mut indexed: Vec<(f64, usize)> = ps.iter().copied().zip(0..).collect();
-    indexed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    indexed.sort_by(|a, b| a.0.order(&b.0));
 
     // BH: adjusted[i] = p[i] * n / (rank+1), then enforce monotonicity from largest rank down
     let mut adjusted = vec![0.0f64; n];
@@ -192,7 +183,7 @@ fn builtin_bonferroni_adjust(args: Vec<Value>) -> Result<Value> {
 fn builtin_bootstrap_ci(args: Vec<Value>) -> Result<Value> {
     let vals = require_float_list(&args[0], "bootstrap_ci")?;
     let n_boot = if args.len() > 1 {
-        (require_int(&args[1], "bootstrap_ci")? as usize).min(10_000)
+        (bl_core::bio_rows::whole_number(&args[1], "bootstrap_ci")?).min(10_000)
     } else {
         1000
     };
@@ -232,7 +223,7 @@ fn builtin_bootstrap_ci(args: Vec<Value>) -> Result<Value> {
         boot_means.push(vec_mean(&sample));
     }
 
-    boot_means.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    boot_means.sort_by(|a, b| a.order(b));
 
     let alpha = (1.0 - confidence) / 2.0;
     let lo_idx = ((alpha * n_boot as f64) as usize).min(n_boot.saturating_sub(1));

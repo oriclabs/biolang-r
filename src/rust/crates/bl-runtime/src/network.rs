@@ -3,9 +3,11 @@
 //! Functions: load_ppi, degree_centrality, betweenness_centrality,
 //!            shortest_path, connected_components, network_enrichment.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
+use bl_core::line_reader::{whole, Line, LineReader};
 use bl_core::value::{Arity, Table, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 // ── Registry ─────────────────────────────────────────────────────────
 
@@ -49,7 +51,7 @@ pub fn call_network_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
 // ── Graph representation ──────────────────────────────────────────────
 // Adjacency list keyed by node name with optional edge weight.
 
-type Graph = HashMap<String, Vec<(String, f64)>>;
+type Graph = BTreeMap<String, Vec<(String, f64)>>;
 
 fn graph_from_table(t: &bl_core::value::Table, func: &str) -> Result<Graph> {
     // Expected columns: node1, node2, [score/weight]
@@ -60,15 +62,11 @@ fn graph_from_table(t: &bl_core::value::Table, func: &str) -> Result<Graph> {
         ));
     }
     let weight_col = t.columns.get(2);
-    let mut g: Graph = HashMap::new();
+    let mut g: Graph = BTreeMap::new();
     for row in t.rows.iter() {
-        let n1 = match row.first() {
-            Some(Value::Str(s)) => s.clone(),
-            _ => continue,
-        };
-        let n2 = match row.get(1) {
-            Some(Value::Str(s)) => s.clone(),
-            _ => continue,
+        let node = |column: usize| Some(row.get(column)?.as_name()?.into_owned());
+        let (Some(n1), Some(n2)) = (node(0), node(1)) else {
+            continue;
         };
         let w: f64 = if weight_col.is_some() {
             match row.get(2) {
@@ -105,7 +103,7 @@ fn graph_from_value(val: &Value, func: &str) -> Result<Graph> {
         // A record literal {A: ["B", "C"]} is the same adjacency list.
         Value::Map(m) | Value::Record(m) => {
             // Map of node → List of neighbor strings
-            let mut g: Graph = HashMap::new();
+            let mut g: Graph = BTreeMap::new();
             for (node, neighbors) in m.iter() {
                 let nbrs = match neighbors {
                     Value::List(l) => l,
@@ -117,9 +115,9 @@ fn graph_from_value(val: &Value, func: &str) -> Result<Graph> {
                     }
                 };
                 for nb in nbrs.iter() {
-                    let nb_str = match nb {
-                        Value::Str(s) => s.clone(),
-                        _ => {
+                    let nb_str = match nb.as_name() {
+                        Some(name) => name.into_owned(),
+                        None => {
                             return Err(BioLangError::type_error(
                                 format!("{func}() neighbor must be Str"),
                                 None,
@@ -149,41 +147,32 @@ fn builtin_load_ppi(args: Vec<Value>) -> Result<Value> {
         Value::Str(s) => s.clone(),
         _ => return Err(BioLangError::type_error("load_ppi() requires Str", None)),
     };
-    let min_score: f64 = if args.len() > 1 {
-        match &args[1] {
-            Value::Float(f) => *f,
-            Value::Int(n) => *n as f64,
-            _ => 400.0,
-        }
-    } else {
-        400.0
-    };
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    for line in text.lines() {
+    let min_score: f64 = crate::arguments::number_or(args.get(1), 400.0, "load_ppi", "min_score")?;
+    let mut first = true;
+    let rows = LineReader::of_text(&text, "load_ppi").all(|line| {
         if line.starts_with('#') || line.trim().is_empty() {
-            continue;
+            return Ok(Line::Skip);
         }
+        let header = std::mem::take(&mut first);
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let p1 = cols[0].to_string();
-        let p2 = cols[1].to_string();
-        // A third column that is not a number marks the header row that
-        // STRING files start with ("protein1 protein2 combined_score"). It
-        // used to be read as an edge between two proteins of those names.
+        let &[p1, p2, ..] = cols.as_slice() else {
+            return Err("it has 1 column, and an interaction has two proteins".to_string());
+        };
         let score: f64 = match cols.get(2) {
             None => 1000.0,
-            Some(text) => match text.parse() {
-                Ok(score) => score,
-                Err(_) => continue,
-            },
+            // STRING files start with "protein1 protein2 combined_score".
+            Some(text) if header && text.parse::<f64>().is_err() => return Ok(Line::Skip),
+            Some(text) => whole(text, "score")?,
         };
         if score < min_score {
-            continue;
+            return Ok(Line::Skip);
         }
-        rows.push(vec![Value::Str(p1), Value::Str(p2), Value::Float(score)]);
-    }
+        Ok(Line::Record(vec![
+            Value::Str(p1.to_string()),
+            Value::Str(p2.to_string()),
+            Value::Float(score),
+        ]))
+    })?;
     Ok(Value::Table(Table::new(
         vec![
             "protein1".to_string(),
@@ -313,8 +302,7 @@ fn builtin_betweenness_centrality(args: Vec<Value>) -> Result<Value> {
             Value::Float(f) => *f,
             _ => 0.0,
         };
-        fb.partial_cmp(&fa)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        fb.order(&fa)
             .then_with(|| a[0].to_string().cmp(&b[0].to_string()))
     });
     Ok(Value::Table(Table::new(
@@ -423,13 +411,14 @@ fn builtin_connected_components(args: Vec<Value>) -> Result<Value> {
         }
     }
     // Group nodes by component root
-    let mut comp_map: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut comp_map: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
     for (i, node) in nodes.iter().enumerate() {
         let root = find(&mut parent, i);
         comp_map.entry(root).or_default().push(node.clone());
     }
     let mut comp_list: Vec<Vec<String>> = comp_map.into_values().collect();
-    comp_list.sort_by(|a, b| b.len().cmp(&a.len()));
+    comp_list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     let rows: Vec<Vec<Value>> = comp_list
         .iter()
         .enumerate()
@@ -459,10 +448,7 @@ fn builtin_network_enrichment(args: Vec<Value>) -> Result<Value> {
     let gene_set: HashSet<String> = match &args[1] {
         Value::List(l) => l
             .iter()
-            .filter_map(|v| match v {
-                Value::Str(s) => Some(s.clone()),
-                _ => None,
-            })
+            .filter_map(|v| Some(v.as_name()?.into_owned()))
             .collect(),
         _ => {
             return Err(BioLangError::type_error(

@@ -1,8 +1,8 @@
+use crate::bgzf_blocks::{block_file, BlockFile};
 use bl_core::error::{BioLangError, ErrorKind, Result};
 use bl_core::value::RecordMap;
 use bl_core::value::{BioSequence, StreamFailure, StreamValue, Table, Value};
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -155,6 +155,7 @@ pub fn fasta_stats(path: &str) -> Result<Value> {
                 Some(Value::Float(f)) => *f,
                 _ => 0.0,
             };
+            bl_core::memory::room(&mut lengths, "the result")?;
             lengths.push(len);
             gc_values.push(gc);
             total_bp += len;
@@ -247,6 +248,7 @@ pub fn read_fasta_table(path: &str) -> Result<Value> {
     let mut rows = Vec::with_capacity(items.len());
     for item in items {
         if let Value::Record(map) = item {
+            bl_core::memory::room(&mut rows, "the result")?;
             rows.push(vec![
                 map.get("id").cloned().unwrap_or(Value::Nil),
                 map.get("description").cloned().unwrap_or(Value::Nil),
@@ -495,6 +497,7 @@ pub fn read_fastq_table(path: &str) -> Result<Value> {
             eprint!("\r\x1b[2Kread_fastq: loading {}/{} reads...", i, total);
         }
         if let Value::Record(map) = item {
+            bl_core::memory::room(&mut rows, "the result")?;
             rows.push(vec![
                 map.get("id").cloned().unwrap_or(Value::Nil),
                 map.get("description").cloned().unwrap_or(Value::Nil),
@@ -568,13 +571,20 @@ impl<R: std::io::BufRead + Send> Iterator for FastaIter<R> {
     type Item = Value;
 
     fn next(&mut self) -> Option<Value> {
-        self.line_buf.clear();
-
-        // Read definition line (>name description)
-        match self.reader.read_definition(&mut self.line_buf) {
-            Ok(0) => return None, // EOF
-            Ok(_) => {}
-            Err(error) => return self.fail(error),
+        // Read definition line (>name description), after blank lines
+        loop {
+            self.line_buf.clear();
+            match self.reader.read_definition(&mut self.line_buf) {
+                Ok(0) => return None, // EOF
+                Ok(_) if self.line_buf.trim().is_empty() => {}
+                Ok(_) => break,
+                Err(error) => return self.fail(bl_core::line_reader::unreadable(&error)),
+            }
+        }
+        // Only the file's first line can be something else: the sequence
+        // before any other '>' takes the lines up to it.
+        if !self.line_buf.starts_with('>') {
+            return self.fail("a record starts with a line that begins with '>'");
         }
 
         // Parse definition to extract name and description
@@ -599,6 +609,10 @@ impl<R: std::io::BufRead + Send> Iterator for FastaIter<R> {
                 // megabase record that difference is most of the parse.
                 let mut seq_buf = seq_buf;
                 seq_buf.make_ascii_uppercase();
+                // Spaces and tabs are not part of a sequence.
+                if seq_buf.iter().any(u8::is_ascii_whitespace) {
+                    seq_buf.retain(|b| !b.is_ascii_whitespace());
+                }
                 let seq_str = match String::from_utf8(seq_buf) {
                     Ok(text) => text,
                     // Not UTF-8, so fall back to the lossy path. Non-ASCII
@@ -662,10 +676,35 @@ fn fastq_stream<R: std::io::BufRead + Send + 'static>(
     Value::Stream(StreamValue::with_failure(label, Box::new(records), failure))
 }
 
+/// Passes the blank lines some programs leave between records or at the end.
+pub(crate) fn skip_blank_lines(reader: &mut impl std::io::BufRead) -> std::io::Result<()> {
+    loop {
+        let ready = reader.fill_buf()?;
+        let blank = ready
+            .iter()
+            .take_while(|b| matches!(b, b'\n' | b'\r'))
+            .count();
+        let more = blank > 0 && blank == ready.len();
+        reader.consume(blank);
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
 impl<R: std::io::BufRead + Send> Iterator for FastqIter<R> {
     type Item = Value;
 
     fn next(&mut self) -> Option<Value> {
+        if let Err(error) = skip_blank_lines(self.reader.get_mut()) {
+            self.failure.report(format!(
+                "{}: record {}: {}",
+                self.label,
+                self.records + 1,
+                bl_core::line_reader::unreadable(&error)
+            ));
+            return None;
+        }
         match self.reader.read_record(&mut self.record_buf) {
             Ok(0) => None, // EOF
             Ok(_) => {
@@ -705,23 +744,6 @@ impl<R: std::io::BufRead + Send> Iterator for FastqIter<R> {
                 None
             }
         }
-    }
-}
-
-/// Open a local file, transparently decompressing `.gz` / `.bgz` via
-/// multi-member gzip (`MultiGzDecoder`, which handles both gzip and BGZF).
-fn open_maybe_gz(path: &str, func: &str) -> Result<Box<dyn std::io::Read>> {
-    let file = std::fs::File::open(path).map_err(|e| {
-        BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("{func}(): cannot open '{path}': {e}"),
-            None,
-        )
-    })?;
-    if path.ends_with(".gz") || path.ends_with(".bgz") {
-        Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
-    } else {
-        Ok(Box::new(file))
     }
 }
 
@@ -765,319 +787,68 @@ pub fn write_text_pieces(
     file.finish()
 }
 
+use bl_core::bio_rows::GFF_COLUMNS;
+use bl_core::bio_rows::{as_record, bedgraph_values, gff_values, named, sam_read, vcf_variant};
 pub(crate) use bl_core::bio_rows::{bed_column_name, bed_values, BED_COLUMNS};
+use bl_core::line_reader::{Line, LineReader, Parsed};
+use bl_core::new_file::NewFile;
 
 /// Read a BED file (BED3/BED6/BED12), returning a Table.
 /// Supports `.gz` / `.bgz` compressed files.
 pub fn read_bed(path: &str) -> Result<Value> {
-    let path = resolve_data_path(path);
-    check_format_mismatch(&path, "bed")?;
-
-    // Try fetch hook first (WASM local file registry)
-    let reader: Box<dyn std::io::Read> = if let Some(Ok(text)) = try_bio_fetch(&path) {
-        if !text.starts_with("ERROR:") {
-            Box::new(std::io::Cursor::new(text.into_bytes()))
-        } else {
-            open_maybe_gz(&path, "bed")?
-        }
-    } else {
-        open_maybe_gz(&path, "bed")?
-    };
-    bed_from_reader(reader)
+    bed_table(open_lines(path, "read_bed", "bed")?)
 }
 
-/// Parse BED text from any reader. The region readers hand this the lines an
-/// index query selected, so both paths build rows the same way.
-pub(crate) fn bed_from_reader(reader: Box<dyn std::io::Read>) -> Result<Value> {
-    use std::io::{BufRead, BufReader};
-
-    let reader = BufReader::with_capacity(128 * 1024, reader);
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut num_fields = 0usize;
-    let mut line_buf = String::new();
-
-    let mut buf_reader = reader;
-    loop {
-        line_buf.clear();
-        let bytes = buf_reader.read_line(&mut line_buf).map_err(|e| {
-            BioLangError::runtime(ErrorKind::IOError, format!("bed(): read error: {e}"), None)
-        })?;
-        if bytes == 0 {
-            break;
-        }
-        let line = line_buf.trim_end();
-        if line.is_empty()
-            || line.starts_with('#')
-            || bio_core::bed_header::is_bed_header_line(line)
-        {
-            continue;
-        }
-        let Some(row) = bed_values(line) else {
-            continue;
-        };
-        num_fields = num_fields.max(row.len());
-        rows.push(row);
-    }
-
+/// The rows of BED lines. The region readers hand this the lines an index
+/// query selected, so both paths build rows the same way.
+pub(crate) fn bed_table(lines: LineReader) -> Result<Value> {
+    let mut rows = lines.all(bed_values)?;
+    let num_fields = rows.iter().map(Vec::len).max().unwrap_or(0);
     // Lines may carry different numbers of the optional columns; a short one
     // leaves the columns it lacks empty.
     for row in &mut rows {
         row.resize(num_fields, Value::Nil);
     }
     let columns: Vec<String> = (0..num_fields.max(3)).map(bed_column_name).collect();
-
     Ok(Value::Table(Table::new(columns, rows)))
 }
 
 /// Read a GFF3 file, returning a Table.
 /// Supports `.gz` / `.bgz` compressed files and stops at the `##FASTA` pragma.
 pub fn read_gff(path: &str) -> Result<Value> {
-    let path = resolve_data_path(path);
-    check_format_mismatch(&path, "gff")?;
-
-    // Try fetch hook first (WASM local file registry)
-    let reader: Box<dyn std::io::Read> = if let Some(Ok(text)) = try_bio_fetch(&path) {
-        if !text.starts_with("ERROR:") {
-            Box::new(std::io::Cursor::new(text.into_bytes()))
-        } else {
-            open_maybe_gz(&path, "gff")?
-        }
-    } else {
-        open_maybe_gz(&path, "gff")?
-    };
-    gff_from_reader(reader)
+    gff_table(open_lines(path, "read_gff", "gff")?)
 }
 
-/// Parse GFF text from any reader. The region readers hand this the lines an
-/// index query selected, so both paths build rows the same way.
-pub(crate) fn gff_from_reader(reader: Box<dyn std::io::Read>) -> Result<Value> {
-    use std::io::{BufRead, BufReader};
-
-    let reader = BufReader::with_capacity(128 * 1024, reader);
-    let columns: Vec<String> = vec![
-        "seqid",
-        "source",
-        "type",
-        "start",
-        "end",
-        "score",
-        "strand",
-        "phase",
-        "attributes",
-    ]
-    .into_iter()
-    .map(|s| s.to_string())
-    .collect();
-
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut line_buf = String::new();
-    let mut buf_reader = reader;
-
-    // String interning for repeated values (seqid, source, type, strand, phase)
-    let mut intern: HashMap<Box<str>, Value> = HashMap::with_capacity(64);
-    let mut intern_val = |s: &str| -> Value {
-        if let Some(cached) = intern.get(s) {
-            return cached.clone();
-        }
-        let val = Value::Str(s.to_string());
-        intern.insert(s.into(), val.clone());
-        val
-    };
-
-    loop {
-        line_buf.clear();
-        let bytes = buf_reader.read_line(&mut line_buf).map_err(|e| {
-            BioLangError::runtime(ErrorKind::IOError, format!("gff(): read error: {e}"), None)
-        })?;
-        if bytes == 0 {
-            break;
-        }
-        let line = line_buf.trim_end();
-        // GFF3 spec: `##FASTA` terminates the feature section; everything
-        // following is embedded FASTA sequence data.
-        if line == "##FASTA" {
-            break;
-        }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // Manual tab-split avoids Vec<&str> allocation per line
-        let mut tabs = line.splitn(10, '\t');
-        let seqid = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let source = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let ftype = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let start = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let end = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let score = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let strand = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let phase = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let attrs = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let mut row = Vec::with_capacity(9);
-        row.push(intern_val(seqid));
-        row.push(intern_val(source));
-        row.push(intern_val(ftype));
-        row.push(parse_int_field(start));
-        row.push(parse_int_field(end));
-        row.push(parse_score_field(score));
-        row.push(intern_val(strand));
-        row.push(intern_val(phase));
-        // Attributes are unique per row — no interning
-        row.push(Value::Str(attrs.to_string()));
-        rows.push(row);
-    }
-
-    Ok(Value::Table(Table::new(columns, rows)))
+/// The rows of GFF lines, as [`bed_table`] for BED.
+pub(crate) fn gff_table(lines: LineReader) -> Result<Value> {
+    let columns = GFF_COLUMNS.iter().map(|c| c.to_string()).collect();
+    Ok(Value::Table(Table::new(columns, lines.all(gff_values)?)))
 }
 
 /// Read a VCF file, returning a List of Variant values.
 /// Supports `.gz` / `.bgz` compressed files.
 pub fn read_vcf(path: &str) -> Result<Value> {
-    let path = resolve_data_path(path);
-    check_format_mismatch(&path, "vcf")?;
-
-    // Try fetch hook first (WASM local file registry)
-    let reader: Box<dyn std::io::Read> = if let Some(Ok(text)) = try_bio_fetch(&path) {
-        if !text.starts_with("ERROR:") {
-            Box::new(std::io::Cursor::new(text.into_bytes()))
-        } else {
-            open_maybe_gz(&path, "read_vcf")?
-        }
-    } else {
-        open_maybe_gz(&path, "read_vcf")?
-    };
-    vcf_from_reader(reader)
+    vcf_list(open_lines(path, "read_vcf", "vcf")?)
 }
 
-/// Parse VCF text from any reader. The region readers hand this the lines an
-/// index query selected, so both paths build rows the same way.
-pub(crate) fn vcf_from_reader(reader: Box<dyn std::io::Read>) -> Result<Value> {
-    use std::io::{BufRead, BufReader};
+/// The variants of VCF lines, as [`bed_table`] for BED.
+pub(crate) fn vcf_list(lines: LineReader) -> Result<Value> {
+    Ok(Value::List(lines.all(vcf_variant)?.into()))
+}
 
-    let reader = BufReader::with_capacity(128 * 1024, reader);
-    let mut variants: Vec<Value> = Vec::new();
-    let mut line_buf = String::new();
-    let mut buf_reader = reader;
-
-    // String interning for repeated values (chrom, filter, id)
-    let mut intern: HashMap<Box<str>, String> = HashMap::with_capacity(64);
-    let mut intern_str = |s: &str| -> String {
-        if let Some(cached) = intern.get(s) {
-            return cached.clone();
+/// A file's lines for the formats with a record on each, decompressed if its
+/// name ends in `.gz` or `.bgz`.
+pub(crate) fn open_lines(path: &str, func: &str, format: &str) -> Result<LineReader> {
+    let path = resolve_data_path(path);
+    // A file the host holds in memory.
+    if let Some(Ok(text)) = try_bio_fetch(&path) {
+        if !text.starts_with("ERROR:") {
+            let text = std::io::Cursor::new(text.into_bytes());
+            return Ok(LineReader::new(Box::new(text), func, &path));
         }
-        let owned = s.to_string();
-        intern.insert(s.into(), owned.clone());
-        owned
-    };
-
-    loop {
-        line_buf.clear();
-        let bytes = buf_reader.read_line(&mut line_buf).map_err(|e| {
-            BioLangError::runtime(
-                ErrorKind::IOError,
-                format!("read_vcf(): read error: {e}"),
-                None,
-            )
-        })?;
-        if bytes == 0 {
-            break;
-        }
-        let line = line_buf.trim_end();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // Manual tab-split: avoids Vec<&str> allocation per line
-        let mut tabs = line.splitn(11, '\t');
-        let chrom = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let pos_s = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let id = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let ref_a = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let alt_a = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let qual_s = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let filt = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let info_s = match tabs.next() {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let genotype = match (tabs.next(), tabs.next()) {
-            (Some(format), Some(sample)) => bl_core::value::sample_genotype(format, sample),
-            _ => String::new(),
-        };
-        let quality = parse_vcf_qual(qual_s);
-        // Store raw INFO string — parsed lazily on .info access
-        // Skip storing _raw for "." (empty INFO) to reduce allocations
-        let info = if info_s == "." {
-            RecordMap::new()
-        } else {
-            let mut m = RecordMap::with_capacity(1);
-            m.insert("_raw".into(), Value::Str(info_s.to_string()));
-            m
-        };
-        variants.push(Value::Variant(std::sync::Arc::new(
-            bl_core::value::VariantValue {
-                chrom: intern_str(chrom),
-                pos: pos_s.parse::<i64>().unwrap_or(0),
-                id: intern_str(id),
-                ref_allele: intern_str(ref_a),
-                alt_allele: intern_str(alt_a),
-                quality,
-                filter: intern_str(filt),
-                info,
-                genotype,
-            },
-        )));
     }
-
-    Ok(Value::List((variants).into()))
+    check_format_mismatch(&path, format)?;
+    Ok(LineReader::new(open_text(&path, func)?, func, &path))
 }
 
 fn read_file_content(path: &str, func: &str) -> Result<String> {
@@ -1096,21 +867,7 @@ fn read_file_content(path: &str, func: &str) -> Result<String> {
             None,
         ));
     }
-    // Guard against reading very large files into memory
-    if let Ok(meta) = std::fs::metadata(&path) {
-        let size = meta.len();
-        if size > 500_000_000 {
-            return Err(BioLangError::runtime(
-                ErrorKind::IOError,
-                format!(
-                    "{func}(): file is too large to read eagerly ({} MB). \
-                     Use a streaming reader instead (e.g. read_fasta(), read_vcf_stream()).",
-                    size / 1_000_000
-                ),
-                None,
-            ));
-        }
-    }
+    bl_core::memory::ensure_file(&path, &format!("{func}()"))?;
     check_format_mismatch(&path, func)?;
     std::fs::read_to_string(&path).map_err(|e| {
         BioLangError::runtime(
@@ -1125,56 +882,6 @@ fn parse_int_field(s: &str) -> Value {
     s.parse::<i64>()
         .map(Value::Int)
         .unwrap_or_else(|_| Value::Str(s.to_string()))
-}
-
-fn parse_numeric_field(s: &str) -> Value {
-    if s == "." {
-        return Value::Nil; // VCF missing value
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        Value::Int(n)
-    } else if let Ok(f) = s.parse::<f64>() {
-        Value::Float(f)
-    } else {
-        Value::Str(s.to_string())
-    }
-}
-
-/// Parse a VCF INFO string (e.g. "DP=30;AF=0.5;MQ=60;DB") into a Record.
-/// Key=Value pairs become {key: value}, bare flags become {key: true}.
-/// Comma-separated values (e.g. "AF=0.45,0.12") become a List.
-/// Values are parsed as Int, Float, or Str. "." means empty record.
-fn parse_vcf_info_field(s: &str) -> Value {
-    if s == "." || s.is_empty() {
-        return Value::Record(RecordMap::new().into());
-    }
-    let mut map = RecordMap::new();
-    for part in s.split(';') {
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((key, val)) = part.split_once('=') {
-            if val.contains(',') {
-                // Multi-value field → parse each element, return as List
-                let items: Vec<Value> = val.split(',').map(parse_numeric_field).collect();
-                map.insert(key.to_string(), Value::List((items).into()));
-            } else {
-                map.insert(key.to_string(), parse_numeric_field(val));
-            }
-        } else {
-            // Bare flag (e.g. "DB", "PASS")
-            map.insert(part.to_string(), Value::Bool(true));
-        }
-    }
-    Value::Record((map).into())
-}
-
-fn parse_score_field(s: &str) -> Value {
-    if s == "." {
-        Value::Nil
-    } else {
-        parse_numeric_field(s)
-    }
 }
 
 // ── validate() ──────────────────────────────────────────────────
@@ -1421,8 +1128,23 @@ pub fn validate_file(path: &str) -> Result<Value> {
         }
         "sam" | "gff" => {
             let content = read_file_content(path, "validate")?;
+            let mut records = LineReader::of_text(&content, "validate");
+            let mut check = |line: &str| match format {
+                "sam" => Ok(sam_read(line)?.map(|_| ())),
+                _ => Ok(gff_values(line)?.map(|_| ())),
+            };
+            while errors.len() < 20 {
+                match records.next_record(&mut check) {
+                    Ok(None) => break,
+                    Ok(Some(())) => {}
+                    Err(error) => {
+                        let message = error.message;
+                        let at = message.find("line ").unwrap_or(0);
+                        errors.push(Value::Str(message[at..].to_string()));
+                    }
+                }
+            }
             lines_checked = content.lines().count() as i64;
-            // Basic check: non-empty
             if lines_checked == 0 {
                 errors.push(Value::Str("empty file".into()));
             }
@@ -1446,57 +1168,20 @@ pub fn validate_file(path: &str) -> Result<Value> {
 /// Supports: QUAL > N, QUAL < N, QUAL >= N, QUAL <= N, FILTER == PASS, DP > N (from INFO).
 /// Returns a Table of matching records.
 pub fn vcf_filter(path: &str, expr: &str) -> Result<Value> {
-    let content = read_file_content(path, "vcf_filter")?;
-
     let filters = parse_vcf_filters(expr)?;
-    let mut variants: Vec<Value> = Vec::new();
-
-    for line in content.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 8 {
-            continue;
-        }
-
-        // Check all filter conditions
-        let mut pass = true;
-        for f in &filters {
-            if !eval_vcf_condition(f, &fields) {
-                pass = false;
-                break;
+    let variants = open_lines(path, "vcf_filter", "vcf")?.all(|line| {
+        Ok(match vcf_variant(line)? {
+            Line::Record(variant) => {
+                let fields: Vec<&str> = line.split('\t').collect();
+                match filters.iter().all(|f| eval_vcf_condition(f, &fields)) {
+                    true => Line::Record(variant),
+                    false => Line::Skip,
+                }
             }
-        }
-
-        if pass {
-            let quality = parse_vcf_qual(fields[5]);
-            let info = match parse_vcf_info_field(fields[7]) {
-                Value::Record(m) => (*m).clone(),
-                _ => RecordMap::new(),
-            };
-            variants.push(Value::Variant(std::sync::Arc::new(
-                bl_core::value::VariantValue {
-                    chrom: fields[0].to_string(),
-                    pos: fields[1].parse::<i64>().unwrap_or(0),
-                    id: fields[2].to_string(),
-                    ref_allele: fields[3].to_string(),
-                    alt_allele: fields[4].to_string(),
-                    quality,
-                    filter: fields[6].to_string(),
-                    info,
-                    genotype: match (fields.get(8), fields.get(9)) {
-                        (Some(format), Some(sample)) => {
-                            bl_core::value::sample_genotype(format, sample)
-                        }
-                        _ => String::new(),
-                    },
-                },
-            )));
-        }
-    }
-
-    Ok(Value::List((variants).into()))
+            other => other,
+        })
+    })?;
+    Ok(Value::List(variants.into()))
 }
 
 enum VcfCondition {
@@ -1624,59 +1309,37 @@ fn extract_info_number(info: &str, key: &str) -> Option<f64> {
 /// Read a SAM file, returning a Table.
 /// Columns: qname, flag, rname, pos, mapq, cigar, rnext, pnext, tlen, seq, qual
 /// Header lines (@) are skipped.
-/// One SAM alignment line as an AlignedRead; `None` for a header line, a
-/// blank one, or one with fewer than the eleven mandatory columns.
-pub(crate) fn sam_line_read(line: &str) -> Option<bio_core::AlignedRead> {
-    if line.is_empty() || line.starts_with('@') {
-        return None;
-    }
-    let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
-    if fields.len() < 11 {
-        return None;
-    }
-    Some(bio_core::AlignedRead {
-        qname: fields[0].to_string(),
-        flag: fields[1].parse().unwrap_or(0),
-        rname: fields[2].to_string(),
-        pos: fields[3].parse().unwrap_or(0),
-        mapq: fields[4].parse().unwrap_or(255),
-        cigar: fields[5].to_string(),
-        rnext: fields[6].to_string(),
-        pnext: fields[7].parse().unwrap_or(0),
-        tlen: fields[8].parse().unwrap_or(0),
-        seq: fields[9].to_string(),
-        qual: fields[10].to_string(),
-    })
-}
-
 pub fn read_sam(path: &str) -> Result<Value> {
-    check_not_bam(path, "read_sam")?;
-    let content = read_file_content(path, "sam")?;
-    let columns = bam_columns();
-    let rows: Vec<Vec<Value>> = content
-        .lines()
-        .filter_map(sam_line_read)
-        .map(|read| bl_core::value::aligned_read_row(&read))
-        .collect();
-    Ok(Value::Table(Table::new(columns, rows)))
+    check_not_bam(&resolve_data_path(path), "read_sam")?;
+    let rows = open_lines(path, "read_sam", "sam")?
+        .all(|line| Ok(sam_read(line)?.map(|read| bl_core::value::aligned_read_row(&read))))?;
+    Ok(Value::Table(Table::new(bam_columns(), rows)))
 }
 
 /// The alignments in a SAM file that overlap `region` (1-based, both ends
 /// included). SAM text has no index, so this reads the file through.
 pub fn read_sam_region(path: &str, region: &str) -> Result<Value> {
-    check_not_bam(path, "read_sam")?;
+    check_not_bam(&resolve_data_path(path), "read_sam")?;
     let bounds = crate::region::Bounds::parse("read_sam", region)?;
-    let content = read_file_content(path, "sam")?;
-    let known: Vec<String> = content
-        .lines()
-        .take_while(|line| line.starts_with('@'))
-        .filter(|line| line.starts_with("@SQ"))
-        .filter_map(|line| {
-            line.split('\t')
-                .find_map(|field| field.strip_prefix("SN:"))
-                .map(str::to_string)
+    let mut known: Vec<String> = Vec::new();
+    let rows = open_lines(path, "read_sam", "sam")?.all(|line| {
+        if line.starts_with("@SQ") {
+            let name = line.split('\t').find_map(|f| f.strip_prefix("SN:"));
+            known.extend(name.map(str::to_string));
+        }
+        Ok(match sam_read(line)? {
+            Line::Record(read) if read.pos > 0 => {
+                let span = crate::region::cigar_reference_length(&read.cigar).max(1);
+                if bounds.overlap(&read.rname, read.pos, read.pos + span - 1) > 0 {
+                    Line::Record(bl_core::value::aligned_read_row(&read))
+                } else {
+                    Line::Skip
+                }
+            }
+            Line::End => Line::End,
+            _ => Line::Skip,
         })
-        .collect();
+    })?;
     if !known.is_empty() && !known.contains(&bounds.name) {
         return Err(crate::region::unknown_name(
             "read_sam",
@@ -1684,17 +1347,6 @@ pub fn read_sam_region(path: &str, region: &str) -> Result<Value> {
             &known,
         ));
     }
-    let rows: Vec<Vec<Value>> = content
-        .lines()
-        .filter_map(sam_line_read)
-        .filter(|read| {
-            read.pos > 0 && {
-                let span = crate::region::cigar_reference_length(&read.cigar).max(1);
-                bounds.overlap(&read.rname, read.pos, read.pos + span - 1) > 0
-            }
-        })
-        .map(|read| bl_core::value::aligned_read_row(&read))
-        .collect();
     Ok(Value::Table(Table::new(bam_columns(), rows)))
 }
 
@@ -1835,6 +1487,30 @@ pub(crate) fn bam_columns() -> Vec<String> {
         .collect()
 }
 
+/// Says so when a BAM lacks the empty block every complete one ends with, as
+/// samtools does: the copy may have been cut short between two blocks, which
+/// nothing else shows.
+fn warn_without_end_marker(path: &str) {
+    use std::io::{Read, Seek, SeekFrom};
+    const END: [u8; 28] = [
+        0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, 0x42, 0x43, 2, 0, 0x1b, 0, 3, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ];
+    let last = || -> std::io::Result<[u8; 28]> {
+        let mut file = File::open(path)?;
+        let mut last = [0; 28];
+        file.seek(SeekFrom::End(-28))?;
+        file.read_exact(&mut last)?;
+        Ok(last)
+    };
+    // A file too short for the marker, or not a file, has errors of its own.
+    if last().is_ok_and(|last| last != END) {
+        bl_core::warnings::warn_once(&format!(
+            "'{path}' has no end marker, so the BAM may be cut short and reads may be missing"
+        ));
+    }
+}
+
 /// Read a BAM file, returning a Table.
 /// Same columns as SAM: qname, flag, rname, pos, mapq, cigar, rnext, pnext, tlen, seq, qual
 pub fn read_bam(path: &str) -> Result<Value> {
@@ -1848,11 +1524,12 @@ pub fn read_bam(path: &str) -> Result<Value> {
         ));
     }
     check_format_mismatch(&path, "bam")?;
+    warn_without_end_marker(&path);
 
     let columns = bam_columns();
 
     let file = open_file(&path)?;
-    let mut reader = noodles_bam::io::Reader::new(BufReader::new(file));
+    let mut reader = noodles_bam::io::Reader::new(block_file(file));
 
     // Read header
     let header = reader.read_header().map_err(|e| {
@@ -1875,13 +1552,12 @@ pub fn read_bam(path: &str) -> Result<Value> {
     loop {
         match reader.read_record_buf(&header, &mut record) {
             Ok(0) => break, // EOF
-            Ok(_) => rows.push(bam_row(&record, &ref_names)),
+            Ok(_) => {
+                bl_core::memory::room(&mut rows, "the result")?;
+                rows.push(bam_row(&record, &ref_names));
+            }
             Err(e) => {
-                return Err(BioLangError::runtime(
-                    ErrorKind::IOError,
-                    format!("bam(): read error: {e}"),
-                    None,
-                ));
+                return Err(bam_error("read_bam", &e));
             }
         }
     }
@@ -1897,49 +1573,56 @@ pub fn read_bam(path: &str) -> Result<Value> {
 ///   Start_Position, End_Position, Strand, Variant_Classification, Variant_Type,
 ///   Reference_Allele, Tumor_Seq_Allele1, Tumor_Seq_Allele2, ...
 pub fn read_maf(path: &str) -> Result<Value> {
-    let content = read_file_content(path, "maf")?;
-    let mut columns: Vec<String> = Vec::new();
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-
-    for line in content.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-
-        // First non-comment line is the header
-        if columns.is_empty() {
-            columns = fields.iter().map(|s| s.to_string()).collect();
-            continue;
-        }
-
-        let row: Vec<Value> = fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                // Parse numeric columns by known names
-                let col_name = columns.get(i).map(|s| s.as_str()).unwrap_or("");
-                match col_name {
-                    "Start_Position" | "End_Position" | "Entrez_Gene_Id" | "t_depth"
-                    | "t_ref_count" | "t_alt_count" | "n_depth" | "n_ref_count" | "n_alt_count" => {
-                        parse_int_field(f)
-                    }
-                    _ => Value::Str(f.to_string()),
-                }
-            })
-            .collect();
-        rows.push(row);
-    }
-
-    if columns.is_empty() {
+    let mut maf = Maf::default();
+    let rows = open_lines(path, "read_maf", "maf")?.all(|line| maf.row(line))?;
+    if maf.columns.is_empty() {
         return Err(BioLangError::runtime(
             ErrorKind::IOError,
             "maf(): no header line found".to_string(),
             None,
         ));
     }
+    Ok(Value::Table(Table::new(maf.columns, rows)))
+}
 
-    Ok(Value::Table(Table::new(columns, rows)))
+/// A MAF file's rows under its own header, the first line that is not a
+/// comment.
+#[derive(Default)]
+struct Maf {
+    columns: Vec<String>,
+}
+
+impl Maf {
+    fn row(&mut self, line: &str) -> Parsed<Vec<Value>> {
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(Line::Skip);
+        }
+        let mut fields = line.split('\t');
+        if self.columns.is_empty() {
+            self.columns = fields.map(str::to_string).collect();
+            return Ok(Line::Skip);
+        }
+        let mut row: Vec<Value> = self
+            .columns
+            .iter()
+            .zip(&mut fields)
+            .map(|(column, text)| match column.as_str() {
+                "Start_Position" | "End_Position" | "Entrez_Gene_Id" | "t_depth"
+                | "t_ref_count" | "t_alt_count" | "n_depth" | "n_ref_count" | "n_alt_count" => {
+                    parse_int_field(text)
+                }
+                _ => Value::Str(text.to_string()),
+            })
+            .collect();
+        if fields.any(|text| !text.is_empty()) {
+            return Err(format!(
+                "it has more values than the header's {} names",
+                self.columns.len()
+            ));
+        }
+        row.resize(self.columns.len(), Value::Nil);
+        Ok(Line::Record(row))
+    }
 }
 
 // ── bedGraph reader ─────────────────────────────────────────────
@@ -1948,331 +1631,56 @@ pub fn read_maf(path: &str) -> Result<Value> {
 /// Columns: chrom, start, end, value
 /// Supports track/browser header lines.
 pub fn read_bedgraph(path: &str) -> Result<Value> {
-    let content = read_file_content(path, "bedgraph")?;
-    let columns: Vec<String> = ["chrom", "start", "end", "value"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    for line in content.lines() {
-        if line.is_empty()
-            || line.starts_with('#')
-            || bio_core::bed_header::is_bed_header_line(line)
-        {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        // Also try space-separated (some tools output this)
-        let fields: Vec<&str> = if fields.len() < 4 {
-            line.split_whitespace().collect()
-        } else {
-            fields
-        };
-        if fields.len() < 4 {
-            continue;
-        }
-        let row = vec![
-            Value::Str(fields[0].to_string()), // chrom
-            parse_int_field(fields[1]),        // start
-            parse_int_field(fields[2]),        // end
-            parse_numeric_field(fields[3]),    // value (float or int)
-        ];
-        rows.push(row);
-    }
-
+    let rows = open_lines(path, "read_bedgraph", "bedgraph")?.all(bedgraph_values)?;
+    let columns = BEDGRAPH_COLUMNS.iter().map(|c| c.to_string()).collect();
     Ok(Value::Table(Table::new(columns, rows)))
 }
+
+const BEDGRAPH_COLUMNS: [&str; 4] = ["chrom", "start", "end", "value"];
 
 // ── Streaming iterators ─────────────────────────────────────────
 //
 // Each yields Value::Record with the same field names as the
 // corresponding Table reader, so `collect() |> table()` round-trips.
 
-/// Helper: open a file for streaming — supports .gz via flate2.
-pub fn open_buf_reader(path: &str) -> Result<Box<dyn std::io::BufRead + Send>> {
-    let file = open_file(path)?;
-    if path.ends_with(".gz") {
-        let decoder = flate2::read::MultiGzDecoder::new(file);
-        Ok(Box::new(BufReader::new(decoder)))
-    } else {
-        Ok(Box::new(BufReader::new(file)))
+/// The lines of a file a stream reads.
+fn stream_lines(path: &str, func: &str) -> Result<(LineReader, String)> {
+    let path = check_file_exists(path)?;
+    if func == "sam" {
+        check_not_bam(&path, func)?;
     }
-}
-
-// ── BED streaming ───────────────────────────────────────────────
-
-struct BedIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-}
-
-impl<R: std::io::BufRead + Send> Iterator for BedIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if line.is_empty()
-                || line.starts_with('#')
-                || bio_core::bed_header::is_bed_header_line(&line)
-            {
-                continue;
-            }
-            let Some(row) = bed_values(line.trim_end()) else {
-                continue;
-            };
-            let mut map = RecordMap::with_capacity(row.len());
-            for (i, value) in row.into_iter().enumerate() {
-                map.insert(bed_column_name(i), value);
-            }
-            return Some(Value::Record((map).into()));
-        }
-    }
+    check_format_mismatch(&path, func)?;
+    let lines = LineReader::new(open_text(&path, func)?, func, &path);
+    Ok((lines, format!("{func}:{path}")))
 }
 
 pub fn read_bed_stream(path: &str) -> Result<Value> {
-    let path = &check_file_exists(path)?;
-    check_format_mismatch(path, "bed")?;
-    use std::io::BufRead;
-    let reader = open_buf_reader(path)?;
-    let label = format!("bed:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(BedIter {
-            lines: reader.lines(),
-        }),
-    )))
-}
-
-// ── GFF streaming ───────────────────────────────────────────────
-
-struct GffIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-}
-
-impl<R: std::io::BufRead + Send> Iterator for GffIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut tabs = line.splitn(10, '\t');
-            let seqid = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let source = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let ftype = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let start = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let end = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let score = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let strand = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let phase = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let attrs = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let mut map = RecordMap::with_capacity(9);
-            map.insert("seqid".into(), Value::Str(seqid.to_string()));
-            map.insert("source".into(), Value::Str(source.to_string()));
-            map.insert("type".into(), Value::Str(ftype.to_string()));
-            map.insert("start".into(), parse_int_field(start));
-            map.insert("end".into(), parse_int_field(end));
-            map.insert("score".into(), parse_score_field(score));
-            map.insert("strand".into(), Value::Str(strand.to_string()));
-            map.insert("phase".into(), Value::Str(phase.to_string()));
-            map.insert("attributes".into(), Value::Str(attrs.to_string()));
-            return Some(Value::Record((map).into()));
-        }
-    }
+    let (lines, label) = stream_lines(path, "bed")?;
+    Ok(bed_stream_from(label, lines))
 }
 
 pub fn read_gff_stream(path: &str) -> Result<Value> {
-    let path = &check_file_exists(path)?;
-    check_format_mismatch(path, "gff")?;
-    use std::io::BufRead;
-    let reader = open_buf_reader(path)?;
-    let label = format!("gff:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(GffIter {
-            lines: reader.lines(),
-        }),
-    )))
-}
-
-// ── VCF streaming ───────────────────────────────────────────────
-
-struct VcfIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-    intern: HashMap<Box<str>, String>,
-}
-
-impl<R: std::io::BufRead + Send> VcfIter<R> {
-    fn intern_str(&mut self, s: &str) -> String {
-        if let Some(cached) = self.intern.get(s) {
-            return cached.clone();
-        }
-        let owned = s.to_string();
-        self.intern.insert(s.into(), owned.clone());
-        owned
-    }
-}
-
-impl<R: std::io::BufRead + Send> Iterator for VcfIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut tabs = line.splitn(11, '\t');
-            let chrom = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let pos_s = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let id = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let ref_a = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let alt_a = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let qual_s = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let filt = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let info_s = match tabs.next() {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let genotype = match (tabs.next(), tabs.next()) {
-                (Some(format), Some(sample)) => bl_core::value::sample_genotype(format, sample),
-                _ => String::new(),
-            };
-            let quality = parse_vcf_qual(qual_s);
-            // Store raw INFO string — parsed lazily on .info access
-            let info = if info_s == "." {
-                RecordMap::new()
-            } else {
-                let mut m = RecordMap::with_capacity(1);
-                m.insert("_raw".into(), Value::Str(info_s.to_string()));
-                m
-            };
-            let chrom_s = self.intern_str(chrom);
-            let id_s = self.intern_str(id);
-            let filt_s = self.intern_str(filt);
-            let ref_s = self.intern_str(ref_a);
-            let alt_s = self.intern_str(alt_a);
-            return Some(Value::Variant(std::sync::Arc::new(
-                bl_core::value::VariantValue {
-                    chrom: chrom_s,
-                    pos: pos_s.parse::<i64>().unwrap_or(0),
-                    id: id_s,
-                    ref_allele: ref_s,
-                    alt_allele: alt_s,
-                    quality,
-                    filter: filt_s,
-                    info,
-                    genotype,
-                },
-            )));
-        }
-    }
+    let (lines, label) = stream_lines(path, "gff")?;
+    Ok(gff_stream_from(label, lines))
 }
 
 pub fn read_vcf_stream(path: &str) -> Result<Value> {
-    let path = &check_file_exists(path)?;
-    check_format_mismatch(path, "vcf")?;
-    use std::io::BufRead;
-    let reader = open_buf_reader(path)?;
-    let label = format!("vcf:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(VcfIter {
-            lines: reader.lines(),
-            intern: HashMap::with_capacity(64),
-        }),
-    )))
-}
-
-// ── SAM streaming ───────────────────────────────────────────────
-
-struct SamIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-}
-
-impl<R: std::io::BufRead + Send> Iterator for SamIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if let Some(read) = sam_line_read(&line) {
-                return Some(Value::Record(
-                    bl_core::value::aligned_read_record(&read).into(),
-                ));
-            }
-        }
-    }
+    let (lines, label) = stream_lines(path, "vcf")?;
+    Ok(vcf_stream_from(label, lines))
 }
 
 pub fn read_sam_stream(path: &str) -> Result<Value> {
-    let path = &check_file_exists(path)?;
-    check_not_bam(path, "sam")?;
-    check_format_mismatch(path, "sam")?;
-    use std::io::BufRead;
-    let reader = open_buf_reader(path)?;
-    let label = format!("sam:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(SamIter {
-            lines: reader.lines(),
-        }),
-    )))
+    let (lines, label) = stream_lines(path, "sam")?;
+    Ok(lines.stream(label, |line| {
+        Ok(sam_read(line)?
+            .map(|read| Value::Record(bl_core::value::aligned_read_record(&read).into())))
+    }))
 }
 
 // ── BAM streaming ───────────────────────────────────────────────
 
 pub(crate) type BamFileReader =
-    noodles_bam::io::Reader<noodles_bgzf::io::reader::Reader<BufReader<File>>>;
+    noodles_bam::io::Reader<noodles_bgzf::io::reader::Reader<BlockFile>>;
 
 /// The part of a BAM a region query reads: the index's chunks, and the
 /// region itself to decide each read by.
@@ -2297,9 +1705,8 @@ struct BamIter {
 }
 
 impl BamIter {
-    /// Put the next read to yield in `record_buf`. `false` at the end, and at
-    /// a read error, which ends a stream as it always has.
-    fn read_next(&mut self) -> bool {
+    /// Put the next read to yield in `record_buf`. `false` at the end.
+    fn read_next(&mut self) -> std::io::Result<bool> {
         let Self {
             reader,
             header,
@@ -2308,18 +1715,16 @@ impl BamIter {
             ..
         } = self;
         let Some(window) = window.as_mut() else {
-            return matches!(reader.read_record_buf(header, record_buf), Ok(n) if n > 0);
+            return Ok(reader.read_record_buf(header, record_buf)? > 0);
         };
         loop {
             let until = match window.until {
                 Some(until) => until,
                 None => {
                     let Some(chunk) = window.chunks.next() else {
-                        return false;
+                        return Ok(false);
                     };
-                    if reader.get_mut().seek(chunk.start()).is_err() {
-                        return false;
-                    }
+                    reader.get_mut().seek(chunk.start())?;
                     window.until = Some(chunk.end());
                     chunk.end()
                 }
@@ -2328,8 +1733,8 @@ impl BamIter {
                 window.until = None;
                 continue;
             }
-            if !matches!(reader.read_record_buf(header, record_buf), Ok(n) if n > 0) {
-                return false;
+            if reader.read_record_buf(header, record_buf)? == 0 {
+                return Ok(false);
             }
             let (Some(reference), Some(start)) = (
                 record_buf.reference_sequence_id(),
@@ -2346,14 +1751,20 @@ impl BamIter {
                 // And leave the chunk being read, or the next call would
                 // carry on reading reads from it.
                 window.until = None;
-                return false;
+                return Ok(false);
             }
             let end = record_buf.alignment_end().map(usize::from).unwrap_or(start);
             if reference == window.reference && end >= window.first {
-                return true;
+                return Ok(true);
             }
         }
     }
+}
+
+/// What a damaged BAM, or one cut short, is reported as.
+fn bam_error(func: &str, error: &std::io::Error) -> BioLangError {
+    let why = bl_core::line_reader::unreadable(error);
+    BioLangError::runtime(ErrorKind::IOError, format!("{func}(): {why}"), None)
 }
 
 /// The reads of `window` as a stream, read as they are asked for.
@@ -2364,61 +1775,47 @@ pub(crate) fn bam_window_stream(
     ref_names: Vec<String>,
     window: BamWindow,
 ) -> Value {
-    Value::Stream(StreamValue::new(
+    Value::Stream(StreamValue::from_results(
         label,
-        Box::new(BamIter {
+        BamIter {
             reader,
             header,
             ref_names,
             record_buf: noodles_sam::alignment::RecordBuf::default(),
             window: Some(window),
-        }),
+        },
     ))
 }
 
 /// Records parsed from `reader` as the whole-file streams parse them, for a
 /// reader that hands over only part of a file.
-pub(crate) fn vcf_stream_from(label: String, reader: Box<dyn std::io::BufRead + Send>) -> Value {
-    use std::io::BufRead;
-    Value::Stream(StreamValue::new(
-        label,
-        Box::new(VcfIter {
-            lines: reader.lines(),
-            intern: HashMap::with_capacity(64),
-        }),
-    ))
+pub(crate) fn vcf_stream_from(label: String, lines: LineReader) -> Value {
+    lines.stream(label, vcf_variant)
 }
 
-pub(crate) fn bed_stream_from(label: String, reader: Box<dyn std::io::BufRead + Send>) -> Value {
-    use std::io::BufRead;
-    Value::Stream(StreamValue::new(
-        label,
-        Box::new(BedIter {
-            lines: reader.lines(),
-        }),
-    ))
+pub(crate) fn bed_stream_from(label: String, lines: LineReader) -> Value {
+    lines.stream(label, |line| as_record(bed_values(line), bed_column_name))
 }
 
-pub(crate) fn gff_stream_from(label: String, reader: Box<dyn std::io::BufRead + Send>) -> Value {
-    use std::io::BufRead;
-    Value::Stream(StreamValue::new(
-        label,
-        Box::new(GffIter {
-            lines: reader.lines(),
-        }),
-    ))
+pub(crate) fn gff_stream_from(label: String, lines: LineReader) -> Value {
+    lines.stream(label, |line| {
+        as_record(gff_values(line), |i| GFF_COLUMNS[i].to_string())
+    })
 }
 
 impl Iterator for BamIter {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        if !self.read_next() {
-            return None;
+    type Item = Result<Value>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.read_next() {
+            Ok(false) => None,
+            Ok(true) => {
+                let read = bam_read(&self.record_buf, &self.ref_names);
+                Some(Ok(Value::Record(
+                    bl_core::value::aligned_read_record(&read).into(),
+                )))
+            }
+            Err(error) => Some(Err(bam_error("bam", &error))),
         }
-        let read = bam_read(&self.record_buf, &self.ref_names);
-        Some(Value::Record(
-            bl_core::value::aligned_read_record(&read).into(),
-        ))
     }
 }
 
@@ -2436,9 +1833,10 @@ pub fn read_bam_stream(path: &str) -> Result<Value> {
         ));
     }
     check_format_mismatch(path, "bam")?;
+    warn_without_end_marker(path);
 
     let file = open_file(path)?;
-    let mut reader = noodles_bam::io::Reader::new(BufReader::new(file));
+    let mut reader = noodles_bam::io::Reader::new(block_file(file));
     let header = reader.read_header().map_err(|e| {
         BioLangError::runtime(
             ErrorKind::IOError,
@@ -2452,328 +1850,35 @@ pub fn read_bam_stream(path: &str) -> Result<Value> {
         .map(|(name, _)| name.to_string())
         .collect();
     let label = format!("bam:{path}");
-    Ok(Value::Stream(StreamValue::new(
+    Ok(Value::Stream(StreamValue::from_results(
         label,
-        Box::new(BamIter {
+        BamIter {
             reader,
             header,
             ref_names,
             record_buf: noodles_sam::alignment::RecordBuf::default(),
             window: None,
-        }),
-    )))
-}
-
-// ── SAM/BAM -> AlignedRead streaming ────────────────────────────
-
-struct SamReadIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-}
-
-impl<R: std::io::BufRead + Send> Iterator for SamReadIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if line.is_empty() || line.starts_with('@') {
-                continue;
-            }
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() < 11 {
-                continue;
-            }
-            return Some(Value::AlignedRead(std::sync::Arc::new(
-                bio_core::AlignedRead {
-                    qname: fields[0].to_string(),
-                    flag: fields[1].parse().unwrap_or(0),
-                    rname: fields[2].to_string(),
-                    pos: fields[3].parse().unwrap_or(0),
-                    mapq: fields[4].parse().unwrap_or(0),
-                    cigar: fields[5].to_string(),
-                    rnext: fields[6].to_string(),
-                    pnext: fields[7].parse().unwrap_or(0),
-                    tlen: fields[8].parse().unwrap_or(0),
-                    seq: fields[9].to_string(),
-                    qual: fields[10].to_string(),
-                },
-            )));
-        }
-    }
-}
-
-/// Read SAM file as a Stream of AlignedRead values.
-pub fn read_sam_records(path: &str) -> Result<Value> {
-    let path_obj = Path::new(path);
-    if !path_obj.exists() {
-        return Err(BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("file not found: {path}"),
-            None,
-        ));
-    }
-    let file = open_file(path)?;
-    let reader = std::io::BufReader::new(file);
-    use std::io::BufRead;
-    let label = format!("sam_records:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(SamReadIter {
-            lines: reader.lines(),
-        }),
-    )))
-}
-
-struct BamReadIter {
-    reader: noodles_bam::io::Reader<noodles_bgzf::io::reader::Reader<BufReader<File>>>,
-    header: noodles_sam::Header,
-    ref_names: Vec<String>,
-    record_buf: noodles_sam::alignment::RecordBuf,
-}
-
-impl Iterator for BamReadIter {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        use noodles_sam::alignment::record::cigar::op::Kind;
-        use noodles_sam::alignment::record::cigar::Op;
-
-        match self
-            .reader
-            .read_record_buf(&self.header, &mut self.record_buf)
-        {
-            Ok(0) | Err(_) => None,
-            Ok(_) => {
-                let rec = &self.record_buf;
-                let qname = rec
-                    .name()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "*".to_string());
-                let flags = rec.flags().bits();
-                let rname = rec
-                    .reference_sequence_id()
-                    .and_then(|id| self.ref_names.get(id))
-                    .cloned()
-                    .unwrap_or_else(|| "*".to_string());
-                let pos = rec
-                    .alignment_start()
-                    .map(|p| usize::from(p) as i64)
-                    .unwrap_or(0);
-                let mapq = rec.mapping_quality().map(u8::from).unwrap_or(255);
-                let cigar = {
-                    let ops = rec.cigar();
-                    if ops.is_empty() {
-                        "*".to_string()
-                    } else {
-                        ops.iter()
-                            .filter_map(|r| r.ok())
-                            .map(|op: Op| {
-                                let ch = match op.kind() {
-                                    Kind::Match => 'M',
-                                    Kind::Insertion => 'I',
-                                    Kind::Deletion => 'D',
-                                    Kind::Skip => 'N',
-                                    Kind::SoftClip => 'S',
-                                    Kind::HardClip => 'H',
-                                    Kind::Pad => 'P',
-                                    Kind::SequenceMatch => '=',
-                                    Kind::SequenceMismatch => 'X',
-                                };
-                                format!("{}{ch}", op.len())
-                            })
-                            .collect::<String>()
-                    }
-                };
-                let rnext = rec
-                    .mate_reference_sequence_id()
-                    .and_then(|id| self.ref_names.get(id))
-                    .cloned()
-                    .unwrap_or_else(|| "*".to_string());
-                let pnext = rec
-                    .mate_alignment_start()
-                    .map(|p| usize::from(p) as i64)
-                    .unwrap_or(0);
-                let tlen = rec.template_length();
-                let seq = {
-                    let seq_buf = rec.sequence();
-                    if seq_buf.is_empty() {
-                        "*".to_string()
-                    } else {
-                        seq_buf.iter().map(char::from).collect()
-                    }
-                };
-                let qual = {
-                    let q = rec.quality_scores();
-                    if q.is_empty() {
-                        "*".to_string()
-                    } else {
-                        q.iter().map(|s| (s + 33) as char).collect()
-                    }
-                };
-                Some(Value::AlignedRead(std::sync::Arc::new(
-                    bio_core::AlignedRead {
-                        qname,
-                        flag: flags,
-                        rname,
-                        pos,
-                        mapq,
-                        cigar,
-                        rnext,
-                        pnext,
-                        tlen: tlen as i64,
-                        seq,
-                        qual,
-                    },
-                )))
-            }
-        }
-    }
-}
-
-// SAFETY: BamReadIter owns its reader/header exclusively and is only accessed
-// through the Arc<Mutex<>> inside StreamValue.
-unsafe impl Send for BamReadIter {}
-
-/// Read BAM file as a Stream of AlignedRead values.
-pub fn read_bam_records(path: &str) -> Result<Value> {
-    let path_obj = Path::new(path);
-    if !path_obj.exists() {
-        return Err(BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("file not found: {path}"),
-            None,
-        ));
-    }
-    let file = open_file(path)?;
-    let mut reader = noodles_bam::io::Reader::new(BufReader::new(file));
-    let header = reader.read_header().map_err(|e| {
-        BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("read_bam_records(): cannot read header: {e}"),
-            None,
-        )
-    })?;
-    let ref_names: Vec<String> = header
-        .reference_sequences()
-        .iter()
-        .map(|(name, _)| name.to_string())
-        .collect();
-    let label = format!("bam_records:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(BamReadIter {
-            reader,
-            header,
-            ref_names,
-            record_buf: noodles_sam::alignment::RecordBuf::default(),
-        }),
+        },
     )))
 }
 
 // ── MAF streaming ───────────────────────────────────────────────
 
-struct MafIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-    columns: Option<Vec<String>>,
-}
-
-impl<R: std::io::BufRead + Send> Iterator for MafIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let fields: Vec<&str> = line.split('\t').collect();
-
-            // First non-comment line is the header
-            if self.columns.is_none() {
-                self.columns = Some(fields.iter().map(|s| s.to_string()).collect());
-                continue;
-            }
-
-            let cols = self.columns.as_ref().unwrap();
-            let mut map = RecordMap::new();
-            for (i, f) in fields.iter().enumerate() {
-                let col_name = cols.get(i).map(|s| s.as_str()).unwrap_or("");
-                let val = match col_name {
-                    "Start_Position" | "End_Position" | "Entrez_Gene_Id" | "t_depth"
-                    | "t_ref_count" | "t_alt_count" | "n_depth" | "n_ref_count" | "n_alt_count" => {
-                        parse_int_field(f)
-                    }
-                    _ => Value::Str(f.to_string()),
-                };
-                if !col_name.is_empty() {
-                    map.insert(col_name.to_string(), val);
-                }
-            }
-            return Some(Value::Record((map).into()));
-        }
-    }
-}
-
 pub fn read_maf_stream(path: &str) -> Result<Value> {
-    let path = &check_file_exists(path)?;
-    check_format_mismatch(path, "maf")?;
-    use std::io::BufRead;
-    let reader = open_buf_reader(path)?;
-    let label = format!("maf:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(MafIter {
-            lines: reader.lines(),
-            columns: None,
-        }),
-    )))
+    let (lines, label) = stream_lines(path, "maf")?;
+    let mut maf = Maf::default();
+    Ok(lines.stream(label, move |line| {
+        Ok(maf.row(line)?.map(|row| named(maf.columns.clone(), row)))
+    }))
 }
 
 // ── BedGraph streaming ──────────────────────────────────────────
 
-struct BedGraphIter<R: std::io::BufRead> {
-    lines: std::io::Lines<R>,
-}
-
-impl<R: std::io::BufRead + Send> Iterator for BedGraphIter<R> {
-    type Item = Value;
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            if line.is_empty()
-                || line.starts_with('#')
-                || bio_core::bed_header::is_bed_header_line(&line)
-            {
-                continue;
-            }
-            let fields: Vec<&str> = line.split('\t').collect();
-            let fields: Vec<&str> = if fields.len() < 4 {
-                line.split_whitespace().collect()
-            } else {
-                fields
-            };
-            if fields.len() < 4 {
-                continue;
-            }
-            let mut map = RecordMap::new();
-            map.insert("chrom".into(), Value::Str(fields[0].to_string()));
-            map.insert("start".into(), parse_int_field(fields[1]));
-            map.insert("end".into(), parse_int_field(fields[2]));
-            map.insert("value".into(), parse_numeric_field(fields[3]));
-            return Some(Value::Record((map).into()));
-        }
-    }
-}
-
 pub fn read_bedgraph_stream(path: &str) -> Result<Value> {
-    let path = &check_file_exists(path)?;
-    check_format_mismatch(path, "bedgraph")?;
-    use std::io::BufRead;
-    let reader = open_buf_reader(path)?;
-    let label = format!("bedgraph:{path}");
-    Ok(Value::Stream(StreamValue::new(
-        label,
-        Box::new(BedGraphIter {
-            lines: reader.lines(),
-        }),
-    )))
+    let (lines, label) = stream_lines(path, "bedgraph")?;
+    Ok(lines.stream(label, |line| {
+        as_record(bedgraph_values(line), |i| BEDGRAPH_COLUMNS[i].to_string())
+    }))
 }
 
 fn check_file_exists(path: &str) -> Result<String> {
@@ -2793,15 +1898,16 @@ fn check_file_exists(path: &str) -> Result<String> {
 /// A file a format writer writes to. A name ending in `.gz` or `.bgz` is
 /// written BGZF-compressed: valid gzip that every reader here (and gzip,
 /// samtools and tabix) reads, and that tabix can index. Any other name is
-/// written as plain text. Call `finish` once everything is written.
-enum OutputFile {
-    Plain(std::io::BufWriter<File>),
-    Bgzf(noodles_bgzf::io::Writer<File>),
+/// written as plain text. Call `finish` once everything is written; without
+/// it, what was under the name stays.
+pub enum OutputFile {
+    Plain(std::io::BufWriter<NewFile>),
+    Bgzf(noodles_bgzf::io::Writer<NewFile>),
 }
 
 impl OutputFile {
-    fn create(path: &str) -> Result<Self> {
-        let file = File::create(path).map_err(|e| {
+    pub fn create(path: &str) -> Result<Self> {
+        let file = NewFile::create(path).map_err(|e| {
             BioLangError::runtime(
                 ErrorKind::IOError,
                 format!("cannot create '{path}': {e}"),
@@ -2816,13 +1922,13 @@ impl OutputFile {
         })
     }
 
-    fn finish(self) -> Result<()> {
-        use std::io::Write;
+    pub fn finish(self) -> Result<()> {
         let done = match self {
-            OutputFile::Plain(mut writer) => writer.flush(),
-            OutputFile::Bgzf(writer) => writer.finish().map(|_| ()),
+            OutputFile::Plain(writer) => writer.into_inner().map_err(|e| e.into_error()),
+            OutputFile::Bgzf(writer) => writer.finish(),
         };
-        done.map_err(|e| BioLangError::runtime(ErrorKind::IOError, e.to_string(), None))
+        done.and_then(NewFile::finish)
+            .map_err(|e| BioLangError::runtime(ErrorKind::IOError, e.to_string(), None))
     }
 }
 
@@ -2842,16 +1948,50 @@ impl std::io::Write for OutputFile {
     }
 }
 
-/// Write records to a FASTA file.
-/// Takes a List of Records with `id` and `seq` fields, and a path.
-/// Hand each item a writer was given to `write`, in order: the items of a
-/// List, the rows of a Table as records, or the items of a Stream as it
-/// yields them, so a stream is written without first being held in memory.
+/// The error for a record a writer cannot write: one without a field in
+/// `needs`, where `seqid|chrom` is either, or an item that is no record. These
+/// were once written as an empty sequence, as position 0 or not at all.
+fn check_record(func: &str, needs: &[&str], number: i64, item: &Value) -> Result<()> {
+    let wrong = |what: String| Err(BioLangError::type_error(format!("{func}(): {what}"), None));
+    match item {
+        Value::Record(fields) => {
+            let given = |key: &str| fields.get(key).is_some_and(|v| !matches!(v, Value::Nil));
+            match needs.iter().find(|need| !need.split('|').any(given)) {
+                Some(need) => {
+                    let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+                    wrong(format!(
+                        "record {number} has no {}; its fields are {}",
+                        need.replace('|', " or "),
+                        names.join(", ")
+                    ))
+                }
+                None => Ok(()),
+            }
+        }
+        Value::Variant(_) if func == "write_vcf" => Ok(()),
+        Value::Interval(_) if func == "write_bed" => Ok(()),
+        other => wrong(format!(
+            "item {number} is {}, not a record",
+            other.type_of()
+        )),
+    }
+}
+
+/// Hand each record of a List, Table or Stream to `write`, one at a time, so
+/// that writing needs memory for one record rather than for all of them. The
+/// first error, or the first error of the stream itself, ends it.
 fn for_each_item(
     records: &Value,
     func: &str,
+    needs: &[&str],
     mut write: impl FnMut(&Value) -> Result<()>,
 ) -> Result<()> {
+    let mut number = 0;
+    let mut write = |item: &Value| {
+        number += 1;
+        check_record(func, needs, number, item)?;
+        write(item)
+    };
     match records {
         Value::List(items) => items.iter().try_for_each(write),
         Value::Table(t) => {
@@ -2873,12 +2013,19 @@ fn for_each_item(
     }
 }
 
+/// A field as text, when the record has it and it is not missing.
+fn field_text(map: &bl_core::value::RecordMap, key: &str) -> Option<String> {
+    map.get(key)
+        .filter(|value| !matches!(value, Value::Nil))
+        .map(|value| value.to_string())
+}
+
 /// Refuse anything a writer cannot take before its output file is created,
 /// so a wrong argument does not leave an empty file behind.
 fn check_writable(records: &Value, func: &str) -> Result<()> {
     match records {
         Value::List(_) | Value::Table(_) | Value::Stream(_) => Ok(()),
-        other => for_each_item(other, func, |_| Ok(())),
+        other => for_each_item(other, func, &[], |_| Ok(())),
     }
 }
 
@@ -2892,15 +2039,12 @@ pub fn write_fasta(records: &Value, path: &str) -> Result<Value> {
     check_writable(records, "write_fasta")?;
     let mut writer = OutputFile::create(&path)?;
     let mut count = 0i64;
-    for_each_item(records, "write_fasta", |item| {
+    for_each_item(records, "write_fasta", &["id", "seq"], |item| {
         let Value::Record(map) = item else {
             return Ok(());
         };
-        let id = map.get("id").map(|v| format!("{v}")).unwrap_or_default();
-        let desc = map
-            .get("description")
-            .map(|v| format!("{v}"))
-            .unwrap_or_default();
+        let id = field_text(map, "id").unwrap_or_default();
+        let desc = field_text(map, "description").unwrap_or_default();
         let seq_bytes: &[u8] = match map.get("seq") {
             Some(Value::DNA(s)) | Some(Value::RNA(s)) | Some(Value::Protein(s)) => {
                 s.data.as_bytes()
@@ -2936,11 +2080,11 @@ pub fn write_fastq(records: &Value, path: &str) -> Result<Value> {
     check_writable(records, "write_fastq")?;
     let mut writer = OutputFile::create(&path)?;
     let mut count = 0i64;
-    for_each_item(records, "write_fastq", |item| {
+    for_each_item(records, "write_fastq", &["id", "seq"], |item| {
         let Value::Record(map) = item else {
             return Ok(());
         };
-        let id = map.get("id").map(|v| format!("{v}")).unwrap_or_default();
+        let id = field_text(map, "id").unwrap_or_default();
         let seq = match map.get("seq") {
             Some(Value::DNA(s)) | Some(Value::RNA(s)) | Some(Value::Protein(s)) => &s.data,
             Some(Value::Str(s)) => s,
@@ -2958,6 +2102,17 @@ pub fn write_fastq(records: &Value, path: &str) -> Result<Value> {
             }
             Some(other) => format!("{other}"),
         };
+        if quality.chars().count() != seq.len() {
+            return Err(BioLangError::type_error(
+                format!(
+                    "write_fastq(): record {} has {} bases and {} qualities",
+                    count + 1,
+                    seq.len(),
+                    quality.chars().count()
+                ),
+                None,
+            ));
+        }
         writeln!(writer, "@{id}\n{seq}\n+\n{quality}").map_err(io_error)?;
         count += 1;
         Ok(())
@@ -2979,7 +2134,7 @@ pub fn write_bed(records: &Value, path: &str) -> Result<Value> {
     check_writable(records, "write_bed")?;
     let mut file = OutputFile::create(&path)?;
     let mut count = 0i64;
-    for_each_item(records, "write_bed", |item| {
+    for_each_item(records, "write_bed", &["chrom", "start", "end"], |item| {
         let fields: Vec<String> = match item {
             Value::Record(map) => {
                 let text = |key: &str| map.get(key).filter(|v| !matches!(v, Value::Nil));
@@ -3020,118 +2175,63 @@ pub fn write_bed(records: &Value, path: &str) -> Result<Value> {
     Ok(Value::Int(count))
 }
 
-/// Write a BedGraph file (chrom, start, end, value) from a Table or List<Record>.
+/// Write a BedGraph file (chrom, start, end, value) from a List, Table or
+/// Stream of records. The columns of a Table that has none of these names are
+/// taken in that order.
 pub fn write_bedgraph(records: &Value, path: &str) -> Result<Value> {
     use std::io::Write;
+    const CHROM: &str = "chrom|chr";
+    const VALUE: &str = "value|score|signal";
+    let func = "write_bedgraph";
     let path = resolve_write_path(path);
-    check_writable(records, "write_bedgraph")?;
+    check_writable(records, func)?;
+    let by_place = match records {
+        Value::Table(t) if t.num_cols() >= 4 => ![CHROM, "start", "end", VALUE]
+            .iter()
+            .flat_map(|names| names.split('|'))
+            .any(|name| t.col_index(name).is_some()),
+        _ => false,
+    };
     let mut writer = OutputFile::create(&path)?;
     let mut count = 0i64;
-    match records {
-        bl_core::value::Value::Table(t) => {
-            let chrom_ci = t
-                .col_index("chrom")
-                .or_else(|| t.col_index("chr"))
-                .unwrap_or(0);
-            let start_ci = t.col_index("start").unwrap_or(1);
-            let end_ci = t.col_index("end").unwrap_or(2);
-            let val_ci = t
-                .col_index("value")
-                .or_else(|| t.col_index("score"))
-                .or_else(|| t.col_index("signal"))
-                .unwrap_or(3);
-            for row in t.rows.iter() {
-                let chrom = match row.get(chrom_ci) {
-                    Some(bl_core::value::Value::Str(s)) => s.as_str(),
-                    _ => ".",
-                };
-                let start = match row.get(start_ci) {
-                    Some(bl_core::value::Value::Int(n)) => *n,
-                    Some(bl_core::value::Value::Float(f)) => *f as i64,
-                    _ => 0,
-                };
-                let end = match row.get(end_ci) {
-                    Some(bl_core::value::Value::Int(n)) => *n,
-                    Some(bl_core::value::Value::Float(f)) => *f as i64,
-                    _ => 0,
-                };
-                let val = match row.get(val_ci) {
-                    Some(bl_core::value::Value::Float(f)) => *f,
-                    Some(bl_core::value::Value::Int(n)) => *n as f64,
-                    _ => 0.0,
-                };
-                writeln!(writer, "{chrom}\t{start}\t{end}\t{val}").map_err(|e| {
-                    BioLangError::runtime(
-                        bl_core::error::ErrorKind::IOError,
-                        format!("write_bedgraph: {e}"),
-                        None,
-                    )
-                })?;
-                count += 1;
-            }
-            writer.finish()?;
-            return Ok(bl_core::value::Value::Int(count));
-        }
-        bl_core::value::Value::List(_) | bl_core::value::Value::Stream(_) => {}
-        _ => {
-            return Err(BioLangError::type_error(
-                "write_bedgraph() requires a List, Table or Stream of records",
-                None,
-            ))
-        }
+    let needs: &[&str] = if by_place {
+        &[]
+    } else {
+        &[CHROM, "start", "end", VALUE]
     };
-    for_each_item(records, "write_bedgraph", |row| {
-        if let bl_core::value::Value::Record(map) = row {
-            let chrom = map
-                .get("chrom")
-                .or_else(|| map.get("chr"))
-                .and_then(|v| {
-                    if let bl_core::value::Value::Str(s) = v {
-                        Some(s.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(".");
-            let start = map
-                .get("start")
-                .and_then(|v| match v {
-                    bl_core::value::Value::Int(n) => Some(*n),
-                    bl_core::value::Value::Float(f) => Some(*f as i64),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let end = map
-                .get("end")
-                .and_then(|v| match v {
-                    bl_core::value::Value::Int(n) => Some(*n),
-                    bl_core::value::Value::Float(f) => Some(*f as i64),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let val = map
-                .get("value")
-                .or_else(|| map.get("score"))
-                .or_else(|| map.get("signal"))
-                .and_then(|v| match v {
-                    bl_core::value::Value::Float(f) => Some(*f),
-                    bl_core::value::Value::Int(n) => Some(*n as f64),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
-            writeln!(writer, "{chrom}\t{start}\t{end}\t{val}").map_err(|e| {
-                BioLangError::runtime(
-                    bl_core::error::ErrorKind::IOError,
-                    format!("write_bedgraph: {e}"),
-                    None,
-                )
-            })?;
-            count += 1;
-        }
+    for_each_item(records, func, needs, |row| {
+        let Value::Record(map) = row else {
+            return Ok(());
+        };
+        let field = |place: usize, names: &str| {
+            let value = if by_place {
+                map.values().nth(place)
+            } else {
+                names.split('|').find_map(|name| map.get(name))
+            };
+            value.unwrap_or(&Value::Nil)
+        };
+        let number = |place: usize, names: &str| match field(place, names) {
+            Value::Int(n) => Ok(*n as f64),
+            Value::Float(f) => Ok(*f),
+            other => Err(BioLangError::type_error(
+                format!(
+                    "{func}(): {} of record {} must be a number, got {}",
+                    names.replace('|', " or "),
+                    count + 1,
+                    other.type_of()
+                ),
+                None,
+            )),
+        };
+        let (chrom, value) = (field(0, CHROM), number(3, VALUE)?);
+        let (start, end) = (number(1, "start")? as i64, number(2, "end")? as i64);
+        writeln!(writer, "{chrom}\t{start}\t{end}\t{value}").map_err(io_error)?;
+        count += 1;
         Ok(())
     })?;
     writer.finish()?;
-    Ok(bl_core::value::Value::Int(count))
+    Ok(Value::Int(count))
 }
 
 /// Write records to a VCF file.
@@ -3193,6 +2293,7 @@ pub fn write_vcf(records: &Value, path: &str) -> Result<Value> {
     .map_err(|e| BioLangError::runtime(ErrorKind::IOError, e.to_string(), None))?;
     let mut count = 0i64;
     let mut write_one = |item: &Value| -> Result<()> {
+        check_record("write_vcf", &["chrom", "pos", "ref"], count + 1, item)?;
         let (chrom, pos, id, ref_a, alt, qual, filt, info_str) = match item {
             Value::Variant(variant_) => {
                 let bl_core::value::VariantValue {
@@ -3221,29 +2322,17 @@ pub fn write_vcf(records: &Value, path: &str) -> Result<Value> {
                 )
             }
             Value::Record(map) => {
-                let chrom = map
-                    .get("chrom")
-                    .map(|v| format!("{v}"))
-                    .unwrap_or(".".into());
-                let pos = map.get("pos").map(|v| format!("{v}")).unwrap_or("0".into());
-                let id = map.get("id").map(|v| format!("{v}")).unwrap_or(".".into());
-                let ref_a = map.get("ref").map(|v| format!("{v}")).unwrap_or(".".into());
-                let alt = map.get("alt").map(|v| format!("{v}")).unwrap_or(".".into());
-                let qual = map
-                    .get("qual")
-                    .or_else(|| map.get("quality"))
-                    .filter(|v| !matches!(v, Value::Nil))
-                    .map(|v| format!("{v}"))
-                    .unwrap_or(".".into());
-                let filt = map
-                    .get("filter")
-                    .map(|v| format!("{v}"))
-                    .unwrap_or(".".into());
-                let info = map
-                    .get("info")
-                    .map(|v| format!("{v}"))
-                    .unwrap_or(".".into());
-                (chrom, pos, id, ref_a, alt, qual, filt, info)
+                let text = |key: &str| field_text(map, key).unwrap_or(".".into());
+                (
+                    text("chrom"),
+                    text("pos"),
+                    text("id"),
+                    text("ref"),
+                    text("alt"),
+                    field_text(map, "qual").unwrap_or_else(|| text("quality")),
+                    text("filter"),
+                    text("info"),
+                )
             }
             _ => return Ok(()),
         };
@@ -3266,7 +2355,7 @@ pub fn write_vcf(records: &Value, path: &str) -> Result<Value> {
     if let Some(item) = &first {
         write_one(item)?;
     }
-    for_each_item(records, "write_vcf", write_one)?;
+    for_each_item(records, "write_vcf", &[], write_one)?;
     file.finish()?;
     Ok(Value::Int(count))
 }
@@ -3281,52 +2370,49 @@ pub fn write_gff(records: &Value, path: &str) -> Result<Value> {
     writeln!(file, "##gff-version 3")
         .map_err(|e| BioLangError::runtime(ErrorKind::IOError, e.to_string(), None))?;
     let mut count = 0i64;
-    for_each_item(records, "write_gff", |item| {
-        if let Value::Record(map) = item {
-            // A missing value is "." in GFF; nil used to be written as "nil".
-            let column = |keys: &[&str], absent: &str| -> String {
-                match keys.iter().find_map(|key| map.get(*key)) {
-                    None | Some(Value::Nil) => absent.to_string(),
-                    Some(Value::Record(attrs)) | Some(Value::Map(attrs)) => {
-                        if attrs.is_empty() {
-                            ".".to_string()
-                        } else {
-                            attrs
-                                .iter()
-                                .map(|(k, v)| format!("{k}={v}"))
-                                .collect::<Vec<_>>()
-                                .join(";")
+    for_each_item(
+        records,
+        "write_gff",
+        &["seqid|chrom", "start", "end"],
+        |item| {
+            if let Value::Record(map) = item {
+                // A missing value is "." in GFF; nil used to be written as "nil".
+                let column = |keys: &[&str], absent: &str| -> String {
+                    match keys.iter().find_map(|key| map.get(*key)) {
+                        None | Some(Value::Nil) => absent.to_string(),
+                        Some(Value::Record(attrs)) | Some(Value::Map(attrs)) => {
+                            if attrs.is_empty() {
+                                ".".to_string()
+                            } else {
+                                attrs
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(";")
+                            }
                         }
+                        Some(v) => format!("{v}"),
                     }
-                    Some(v) => format!("{v}"),
-                }
-            };
-            let seqid = column(&["seqid", "chrom"], ".");
-            let source = column(&["source"], ".");
-            let feature = column(&["type", "feature"], ".");
-            let start = column(&["start"], "0");
-            let end = column(&["end"], "0");
-            let score = column(&["score"], ".");
-            let strand = column(&["strand"], ".");
-            let phase = column(&["phase", "frame"], ".");
-            let attrs = column(&["attributes"], ".");
-            writeln!(
+                };
+                let seqid = column(&["seqid", "chrom"], ".");
+                let source = column(&["source"], ".");
+                let feature = column(&["type", "feature"], ".");
+                let start = column(&["start"], "0");
+                let end = column(&["end"], "0");
+                let score = column(&["score"], ".");
+                let strand = column(&["strand"], ".");
+                let phase = column(&["phase", "frame"], ".");
+                let attrs = column(&["attributes"], ".");
+                writeln!(
                 file,
                 "{seqid}\t{source}\t{feature}\t{start}\t{end}\t{score}\t{strand}\t{phase}\t{attrs}"
             )
-            .map_err(io_error)?;
-            count += 1;
-        }
-        Ok(())
-    })?;
+                .map_err(io_error)?;
+                count += 1;
+            }
+            Ok(())
+        },
+    )?;
     file.finish()?;
     Ok(Value::Int(count))
-}
-
-/// A VCF QUAL column: `None` for `.` (missing) or text that is not a number.
-fn parse_vcf_qual(text: &str) -> Option<f64> {
-    match text.trim() {
-        "." | "" => None,
-        s => s.parse::<f64>().ok(),
-    }
 }

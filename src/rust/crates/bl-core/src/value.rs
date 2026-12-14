@@ -778,6 +778,36 @@ impl Table {
         self.columns.iter().position(|c| c == name)
     }
 
+    /// The column of a VCF field: `ref`, `REF` as in the file, or `ref_` as
+    /// vcf_parse() names it.
+    pub fn vcf_col(&self, name: &str) -> Option<usize> {
+        self.col_index(name)
+            .or_else(|| self.col_index(&name.to_uppercase()))
+            .or_else(|| self.col_index(&format!("{name}_")))
+    }
+
+    /// The table of a list of Variants, which is what read_vcf() gives, with
+    /// the columns of [`VariantValue::to_record`]. `None` when the list holds
+    /// anything else.
+    pub fn from_variants(items: &[Value]) -> Option<Table> {
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Value::Variant(variant) => {
+                    rows.push(variant.to_record().into_iter().map(|(_, v)| v).collect())
+                }
+                _ => return None,
+            }
+        }
+        let columns = [
+            "chrom", "pos", "id", "ref", "alt", "qual", "filter", "info", "genotype",
+        ];
+        Some(Table::new(
+            columns.iter().map(|c| c.to_string()).collect(),
+            rows,
+        ))
+    }
+
     /// Convert row i to a Record, with its fields in column order.
     pub fn row_to_record(&self, i: usize) -> RecordMap {
         let mut map = RecordMap::new();
@@ -906,6 +936,33 @@ impl StreamValue {
         }
     }
 
+    /// A stream of results: it ends at the first error, and gives it. What a
+    /// reader returns when a file may turn out to be damaged half way.
+    pub fn from_results(
+        label: impl Into<String>,
+        mut results: impl Iterator<Item = Result<Value, crate::error::BioLangError>> + Send + 'static,
+    ) -> Self {
+        let failure = StreamFailure::new();
+        let report = failure.clone();
+        let mut done = false;
+        let values = std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let value = match results.next() {
+                Some(Ok(value)) => Some(value),
+                Some(Err(error)) => {
+                    report.report_error(error);
+                    None
+                }
+                None => None,
+            };
+            done = value.is_none();
+            value
+        });
+        Self::with_failure(label, Box::new(values), failure)
+    }
+
     /// A stream made from this one (`iter` pulls from it), sharing its failure.
     pub fn derive(
         &self,
@@ -941,7 +998,7 @@ impl StreamValue {
     pub fn try_collect_all(&self) -> Result<Vec<Value>, crate::error::BioLangError> {
         let mut items = Vec::new();
         while let Some(value) = self.next_checked()? {
-            items.push(value);
+            crate::memory::push(&mut items, value, &self.label)?;
         }
         Ok(items)
     }
@@ -951,7 +1008,14 @@ impl StreamValue {
         self.state
             .started
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let result = self.inner.lock().unwrap().next();
+        // What the caller keeps of the stream may be all of it.
+        let result = match crate::memory::check() {
+            Ok(()) => self.inner.lock().unwrap().next(),
+            Err(error) => {
+                self.state.failure.report_error(error);
+                None
+            }
+        };
         if result.is_none() {
             self.state
                 .exhausted
@@ -1101,6 +1165,26 @@ impl Value {
         match self {
             Value::Int(n) => Some(*n),
             _ => None,
+        }
+    }
+
+    /// A whole number, such as a position or a count. R and JSON write 100 as
+    /// 100.0, so a Float without a fraction is one.
+    pub fn as_whole(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            Value::Float(f) if f.fract() == 0.0 && f.abs() < 9e15 => Some(*f as i64),
+            _ => None,
+        }
+    }
+
+    /// A name, such as a chromosome or a gene. A column of names that are all
+    /// numbers, such as chromosomes 1 and 2 or Entrez genes, is read from a
+    /// file as numbers, so a whole number is a name too.
+    pub fn as_name(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Value::Str(s) => Some(s.as_str().into()),
+            other => other.as_whole().map(|n| n.to_string().into()),
         }
     }
 

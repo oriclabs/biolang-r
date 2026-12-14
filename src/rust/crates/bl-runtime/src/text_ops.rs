@@ -119,6 +119,7 @@ fn resolve_input_lines(input: &Value, func: &str) -> Result<Vec<String>> {
             {
                 let path = std::path::Path::new(s.as_str());
                 if path.is_file() {
+                    bl_core::memory::ensure_file(path, &format!("{func}()"))?;
                     let content = std::fs::read_to_string(path).map_err(|e| {
                         BioLangError::runtime(
                             ErrorKind::IOError,
@@ -451,6 +452,7 @@ fn resolve_input_text(input: &Value, func: &str) -> Result<String> {
             {
                 let path = std::path::Path::new(s.as_str());
                 if path.is_file() {
+                    bl_core::memory::ensure_file(path, &format!("{func}()"))?;
                     return std::fs::read_to_string(path).map_err(|e| {
                         BioLangError::runtime(
                             ErrorKind::IOError,
@@ -488,11 +490,26 @@ fn builtin_tee(args: Vec<Value>) -> Result<Value> {
 #[cfg(feature = "native")]
 fn builtin_shell(args: Vec<Value>) -> Result<Value> {
     let cmd = require_str(&args[0], "shell")?;
-    let stdin_data = if args.len() > 1 {
-        Some(format!("{}", args[1]))
-    } else {
-        None
+    // {cwd: ..., stdin: ...} are options; anything else is the command's input.
+    let options = match args.get(1) {
+        Some(Value::Record(map)) | Some(Value::Map(map))
+            if !map.is_empty() && map.keys().all(|key| key == "cwd" || key == "stdin") =>
+        {
+            Some(map)
+        }
+        _ => None,
     };
+    let folder = match options.and_then(|map| map.get("cwd")) {
+        None | Some(Value::Nil) => None,
+        Some(folder) => Some(require_str(folder, "shell")?),
+    };
+    // Without input, or with nil, the command finds its input at an end.
+    let stdin_data = match options {
+        Some(map) => map.get("stdin"),
+        None => args.get(1),
+    }
+    .filter(|text| !matches!(text, Value::Nil))
+    .map(|text| text.to_string());
 
     let shell_cmd = if cfg!(target_os = "windows") {
         ("cmd", "/C")
@@ -500,7 +517,11 @@ fn builtin_shell(args: Vec<Value>) -> Result<Value> {
         ("sh", "-c")
     };
 
-    let mut child = std::process::Command::new(shell_cmd.0)
+    let mut command = std::process::Command::new(shell_cmd.0);
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    }
+    let mut child = command
         .arg(shell_cmd.1)
         .arg(cmd)
         .stdin(if stdin_data.is_some() {
@@ -562,8 +583,19 @@ fn builtin_count_lines(args: Vec<Value>) -> Result<Value> {
         )
     })?;
     let reader = BufReader::new(file);
-    let count = reader.lines().count();
-    Ok(Value::Int(count as i64))
+    // Bytes, so that it counts a file in any encoding.
+    let mut count = 0;
+    for line in reader.split(b'\n') {
+        line.map_err(|e| {
+            BioLangError::runtime(
+                ErrorKind::IOError,
+                format!("count_lines() cannot read '{path}': {e}"),
+                None,
+            )
+        })?;
+        count += 1;
+    }
+    Ok(Value::Int(count))
 }
 
 // ── stream_lines (native only) ──────────────────────────────────
@@ -571,7 +603,7 @@ fn builtin_count_lines(args: Vec<Value>) -> Result<Value> {
 #[cfg(feature = "native")]
 fn builtin_stream_lines(args: Vec<Value>) -> Result<Value> {
     let path = require_str(&args[0], "stream_lines")?;
-    use std::io::{BufRead, BufReader};
+    use bl_core::line_reader::{Line, LineReader};
     let file = std::fs::File::open(path).map_err(|e| {
         BioLangError::runtime(
             ErrorKind::IOError,
@@ -579,45 +611,40 @@ fn builtin_stream_lines(args: Vec<Value>) -> Result<Value> {
             None,
         )
     })?;
-    let reader = BufReader::new(file);
-    let iter = reader.lines().filter_map(|l| l.ok()).map(Value::Str);
-    Ok(Value::Stream(StreamValue::new("lines", Box::new(iter))))
+    let reader = LineReader::new(
+        Box::new(std::io::BufReader::new(file)),
+        "stream_lines",
+        path,
+    );
+    Ok(reader.stream("lines".to_string(), |line| {
+        Ok(Line::Record(Value::Str(line.to_string())))
+    }))
 }
 
 // ── stream_concat ───────────────────────────────────────────────
 
 fn builtin_stream_concat(args: Vec<Value>) -> Result<Value> {
-    let iter_a = match args[0].clone() {
-        Value::Stream(s) => s.try_collect_all()?.into_iter(),
-        Value::List(l) => l.as_ref().clone().into_iter(),
-        other => {
-            return Err(BioLangError::type_error(
-                format!(
-                    "stream_concat() requires Stream or List, got {}",
-                    other.type_of()
-                ),
-                None,
-            ))
-        }
-    };
-    let iter_b = match args[1].clone() {
-        Value::Stream(s) => s.try_collect_all()?.into_iter(),
-        Value::List(l) => l.as_ref().clone().into_iter(),
-        other => {
-            return Err(BioLangError::type_error(
-                format!(
-                    "stream_concat() requires Stream or List, got {}",
-                    other.type_of()
-                ),
-                None,
-            ))
-        }
-    };
-    let combined = iter_a.chain(iter_b);
-    Ok(Value::Stream(StreamValue::new(
-        "concat",
-        Box::new(combined),
-    )))
+    // Each is read as it is asked for: neither has to fit in memory.
+    let mut parts = Vec::with_capacity(2);
+    for arg in args {
+        parts.push(match arg {
+            Value::Stream(stream) => stream,
+            Value::List(items) => StreamValue::from_list("list", items.as_ref().clone()),
+            other => {
+                return Err(BioLangError::type_error(
+                    format!(
+                        "stream_concat() requires Stream or List, got {}",
+                        other.type_of()
+                    ),
+                    None,
+                ))
+            }
+        });
+    }
+    let items = parts
+        .into_iter()
+        .flat_map(|stream| std::iter::from_fn(move || stream.next_checked().transpose()));
+    Ok(Value::Stream(StreamValue::from_results("concat", items)))
 }
 
 #[cfg(test)]
@@ -635,6 +662,46 @@ mod tests {
                 .collect(),
             other => panic!("expected a list, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn shell_runs_in_the_folder_it_is_given() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("only_here.txt"), "x").unwrap();
+        let list = if cfg!(windows) { "dir /b" } else { "ls" };
+        let mut options = bl_core::value::RecordMap::new();
+        let path = folder.path().to_string_lossy().into_owned();
+        options.insert("cwd".into(), Value::Str(path));
+        let result =
+            super::builtin_shell(vec![Value::Str(list.into()), Value::Record(options.into())]);
+        assert!(result.unwrap().to_string().contains("only_here.txt"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn nil_is_no_input_for_a_shell_command() {
+        // Both print the input they get.
+        let print = if cfg!(windows) { "findstr x*" } else { "cat" };
+        let output = |input: Value| {
+            let answer = super::builtin_shell(vec![Value::Str(print.into()), input]).unwrap();
+            let Value::Record(answer) = answer else {
+                panic!("not a record")
+            };
+            answer["stdout"].to_string()
+        };
+        let options = |value: Value| {
+            let mut options = bl_core::value::RecordMap::new();
+            options.insert("stdin".into(), value);
+            Value::Record(options.into())
+        };
+        assert_eq!(output(Value::Nil), "");
+        assert_eq!(output(options(Value::Nil)), "");
+        assert_eq!(output(Value::Str("text".into())).trim_end(), "text");
+        assert_eq!(
+            output(options(Value::Str("text".into()))).trim_end(),
+            "text"
+        );
     }
 
     #[test]

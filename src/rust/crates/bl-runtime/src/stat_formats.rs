@@ -268,6 +268,7 @@ fn builtin_read_dta(args: Vec<Value>) -> Result<Value> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file_bytes(path: &str, func: &str) -> Result<Vec<u8>> {
+    bl_core::memory::ensure_file(path, &format!("{func}()"))?;
     std::fs::read(path).map_err(|e| {
         BioLangError::runtime(
             ErrorKind::IOError,
@@ -906,6 +907,14 @@ pub fn parse_sav_bytes(bytes: &[u8]) -> Result<Table> {
         }
     };
 
+    // -1 stands for a writer that did not know the number.
+    if ncases > 0 && case_slots > 0 && decoded_rows.len() < ncases as usize {
+        return Err(sav_cut_short(format!(
+            "the file says it has {ncases} cases and holds {}",
+            decoded_rows.len()
+        )));
+    }
+
     let col_names: Vec<String> = logical_cols.iter().map(|c| c.name.clone()).collect();
     let mut meta = TableMeta {
         dataset_label: if file_label.is_empty() {
@@ -1152,6 +1161,14 @@ fn assemble_sav_row(
     row
 }
 
+fn sav_cut_short(what: String) -> BioLangError {
+    BioLangError::runtime(
+        ErrorKind::IOError,
+        format!("read_sav(): {what}; it is cut short or damaged"),
+        None,
+    )
+}
+
 fn decode_sav_uncompressed(
     data: &[u8],
     le: bool,
@@ -1167,6 +1184,9 @@ fn decode_sav_uncompressed(
     let max_rows = if ncases >= 0 {
         (ncases as usize).min(data.len() / row_bytes)
     } else {
+        if !data.len().is_multiple_of(row_bytes) {
+            return Err(sav_cut_short("the file ends inside a case".into()));
+        }
         data.len() / row_bytes
     };
     let mut rows = Vec::with_capacity(max_rows);
@@ -1177,6 +1197,7 @@ fn decode_sav_uncompressed(
             let chunk: [u8; 8] = data[base + s * 8..base + (s + 1) * 8].try_into().unwrap();
             cells[s] = SavSlotCell::Bytes(chunk);
         }
+        bl_core::memory::room(&mut rows, "the result")?;
         rows.push(assemble_sav_row(&cells, le, sysmis, cols));
     }
     Ok(rows)
@@ -1199,7 +1220,9 @@ fn decode_sav_bytecode(
     } else {
         None
     };
-    let mut rows = Vec::with_capacity(target_rows.unwrap_or(0));
+    // A code of one byte is the least a value takes.
+    let most = data.len() / case_slots;
+    let mut rows = Vec::with_capacity(target_rows.unwrap_or(0).min(most));
     let mut cells = vec![SavSlotCell::Numeric(None); case_slots];
     let mut slot_pos = 0usize;
     let mut pos = 0usize;
@@ -1240,9 +1263,13 @@ fn decode_sav_bytecode(
         cells[slot_pos] = cell;
         slot_pos += 1;
         if slot_pos == case_slots {
+            bl_core::memory::room(&mut rows, "the result")?;
             rows.push(assemble_sav_row(&cells, le, sysmis, cols));
             slot_pos = 0;
         }
+    }
+    if slot_pos != 0 {
+        return Err(sav_cut_short("the file ends inside a case".into()));
     }
     Ok(rows)
 }
@@ -1643,6 +1670,7 @@ fn parse_dta_modern(bytes: &[u8]) -> Result<Table> {
             };
             row.push(val);
         }
+        bl_core::memory::room(&mut rows, "the result")?;
         rows.push(row);
     }
 
@@ -1770,6 +1798,7 @@ fn parse_dta_classic(bytes: &[u8]) -> Result<Table> {
             };
             row.push(val);
         }
+        bl_core::memory::room(&mut rows, "the result")?;
         rows.push(row);
     }
 

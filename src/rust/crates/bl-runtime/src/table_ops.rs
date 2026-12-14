@@ -1,4 +1,5 @@
 use bl_core::error::{BioLangError, ErrorKind, Result};
+use bl_core::sorting::{value_order as val_cmp, value_order_down};
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, Table, Value};
 use std::collections::HashMap;
@@ -144,10 +145,6 @@ pub fn is_table_builtin(name: &str) -> bool {
             | "col_max"
             | "group_stats"
             | "col_width"
-            | "csv"
-            | "tsv"
-            | "write_csv"
-            | "write_tsv"
             | "bed_intersect"
             | "bed_subtract"
             | "bed_merge"
@@ -185,9 +182,12 @@ pub fn call_table_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         "filter_by" => builtin_filter_by(args),
         "multi_filter_by" => builtin_multi_filter_by(args),
         "count_where" => builtin_count_where(args),
-        // A parsed VCF table goes to the table implementation; a list of
-        // Variant values is summarised here.
-        "variant_summary" if matches!(args.first(), Some(Value::Table(_))) => {
+        // vcf_parse() names REF `ref_`, and its tables have had a summary of
+        // their own, by kind. Other variants are summarised here.
+        "variant_summary"
+            if args.len() == 1
+                && matches!(args.first(), Some(Value::Table(t)) if t.col_index("ref_").is_some()) =>
+        {
             crate::variants::call_variants_builtin("variant_summary", args)
         }
         "variant_summary" => builtin_variant_summary(args),
@@ -225,10 +225,6 @@ pub fn call_table_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         "col_max" => builtin_col_max(args),
         "group_stats" => builtin_group_stats(args),
         "col_width" => builtin_col_width(args),
-        "csv" => builtin_read_delimited(args, ','),
-        "tsv" => builtin_read_delimited(args, '\t'),
-        "write_csv" => builtin_write_delimited(args, ','),
-        "write_tsv" => builtin_write_delimited(args, '\t'),
         "bed_intersect" => builtin_bed_intersect(args),
         "bed_subtract" => builtin_bed_subtract(args),
         "bed_merge" => builtin_bed_merge(args),
@@ -357,8 +353,11 @@ fn builtin_arrange(args: Vec<Value>) -> Result<Value> {
     let mut rows = table.rows.to_vec();
     rows.sort_by(|a, b| {
         for &(ci, asc) in &specs {
-            let cmp = val_cmp(&a[ci], &b[ci]);
-            let cmp = if asc { cmp } else { cmp.reverse() };
+            let cmp = if asc {
+                val_cmp(&a[ci], &b[ci])
+            } else {
+                value_order_down(&a[ci], &b[ci])
+            };
             if cmp != std::cmp::Ordering::Equal {
                 return cmp;
             }
@@ -369,25 +368,6 @@ fn builtin_arrange(args: Vec<Value>) -> Result<Value> {
     Ok(Value::Table(
         Table::new(table.columns.clone(), rows).with_meta(table.meta.clone()),
     ))
-}
-
-fn val_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Int(a), Value::Int(b)) => a.cmp(b),
-        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Int(a), Value::Float(b)) => (*a as f64)
-            .partial_cmp(b)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Float(a), Value::Int(b)) => a
-            .partial_cmp(&(*b as f64))
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Str(a), Value::Str(b)) => a.cmp(b),
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        (Value::Nil, Value::Nil) => std::cmp::Ordering::Equal,
-        (Value::Nil, _) => std::cmp::Ordering::Less,
-        (_, Value::Nil) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
-    }
 }
 
 // ── distinct(table) or distinct(table, col) ─────────────────────────
@@ -411,6 +391,7 @@ fn builtin_distinct(args: Vec<Value>) -> Result<Value> {
             let key = format!("{}", row[ci]);
             if !seen.contains(&key) {
                 seen.push(key);
+                bl_core::memory::room(&mut rows, "the result")?;
                 rows.push(row.clone());
             }
         }
@@ -429,6 +410,7 @@ fn builtin_distinct(args: Vec<Value>) -> Result<Value> {
                 .join("\t");
             if !seen.contains(&key) {
                 seen.push(key);
+                bl_core::memory::room(&mut rows, "the result")?;
                 rows.push(row.clone());
             }
         }
@@ -763,96 +745,6 @@ fn builtin_filter_by(args: Vec<Value>) -> Result<Value> {
     let op = require_str(&args[2], "filter_by")?;
     let cmp_val = &args[3];
 
-    // Extract field value from a Variant
-    fn variant_field(v: &Value, field: &str) -> Option<Value> {
-        if let Value::Variant(variant_) = v {
-            let bl_core::value::VariantValue {
-                chrom,
-                pos,
-                id,
-                ref_allele,
-                alt_allele,
-                filter,
-                info,
-                genotype,
-                ..
-            } = &**variant_;
-            Some(match field {
-                "chrom" => Value::Str(chrom.clone()),
-                "pos" => Value::Int(*pos),
-                "id" => Value::Str(id.clone()),
-                "ref_allele" | "ref" => Value::Str(ref_allele.clone()),
-                "alt_allele" | "alt" => Value::Str(alt_allele.clone()),
-                "quality" | "qual" => variant_.quality_value(),
-                "filter" => Value::Str(filter.clone()),
-                "genotype" | "gt" if genotype.is_empty() => Value::Nil,
-                "genotype" | "gt" => Value::Str(genotype.clone()),
-                "is_het" | "is_hom_ref" | "is_hom_alt" => {
-                    use bl_core::value::Zygosity;
-                    let want = match field {
-                        "is_het" => Zygosity::Het,
-                        "is_hom_ref" => Zygosity::HomRef,
-                        _ => Zygosity::HomAlt,
-                    };
-                    Value::Bool(variant_.zygosity() == Some(want))
-                }
-                "is_snp" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    Value::Bool(ref_allele.len() == 1 && first_alt.len() == 1)
-                }
-                "is_indel" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    Value::Bool(ref_allele.len() != first_alt.len())
-                }
-                "variant_type" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    let t = if ref_allele.len() == 1 && first_alt.len() == 1 {
-                        "SNP"
-                    } else if ref_allele.len() != first_alt.len() {
-                        "INDEL"
-                    } else {
-                        "MNP"
-                    };
-                    Value::Str(t.to_string())
-                }
-                _ => {
-                    // Check direct info keys first
-                    if let Some(v) = info.get(field) {
-                        if field != "_raw" {
-                            return Some(v.clone());
-                        }
-                    }
-                    // Lazy INFO: parse _raw and look up field
-                    if info.len() == 1 {
-                        if let Some(Value::Str(raw)) = info.get("_raw") {
-                            for part in raw.split(';') {
-                                if part.is_empty() {
-                                    continue;
-                                }
-                                if let Some((key, val)) = part.split_once('=') {
-                                    if key == field {
-                                        if val == "." {
-                                            return Some(Value::Nil);
-                                        } else if let Ok(n) = val.parse::<i64>() {
-                                            return Some(Value::Int(n));
-                                        } else if let Ok(f) = val.parse::<f64>() {
-                                            return Some(Value::Float(f));
-                                        } else {
-                                            return Some(Value::Str(val.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return None;
-                }
-            })
-        } else {
-            None
-        }
-    }
-
     // Extract field from Record/Map
     fn record_field(v: &Value, field: &str) -> Option<Value> {
         match v {
@@ -979,94 +871,6 @@ fn builtin_multi_filter_by(args: Vec<Value>) -> Result<Value> {
         i += 3;
     }
 
-    // Reuse the same field/compare logic from filter_by
-    fn variant_field(v: &Value, field: &str) -> Option<Value> {
-        if let Value::Variant(variant_) = v {
-            let bl_core::value::VariantValue {
-                chrom,
-                pos,
-                id,
-                ref_allele,
-                alt_allele,
-                filter,
-                info,
-                genotype,
-                ..
-            } = &**variant_;
-            Some(match field {
-                "chrom" => Value::Str(chrom.clone()),
-                "pos" => Value::Int(*pos),
-                "id" => Value::Str(id.clone()),
-                "ref_allele" | "ref" => Value::Str(ref_allele.clone()),
-                "alt_allele" | "alt" => Value::Str(alt_allele.clone()),
-                "quality" | "qual" => variant_.quality_value(),
-                "filter" => Value::Str(filter.clone()),
-                "genotype" | "gt" if genotype.is_empty() => Value::Nil,
-                "genotype" | "gt" => Value::Str(genotype.clone()),
-                "is_het" | "is_hom_ref" | "is_hom_alt" => {
-                    use bl_core::value::Zygosity;
-                    let want = match field {
-                        "is_het" => Zygosity::Het,
-                        "is_hom_ref" => Zygosity::HomRef,
-                        _ => Zygosity::HomAlt,
-                    };
-                    Value::Bool(variant_.zygosity() == Some(want))
-                }
-                "is_snp" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    Value::Bool(ref_allele.len() == 1 && first_alt.len() == 1)
-                }
-                "is_indel" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    Value::Bool(ref_allele.len() != first_alt.len())
-                }
-                "variant_type" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    let t = if ref_allele.len() == 1 && first_alt.len() == 1 {
-                        "SNP"
-                    } else if ref_allele.len() != first_alt.len() {
-                        "INDEL"
-                    } else {
-                        "MNP"
-                    };
-                    Value::Str(t.to_string())
-                }
-                _ => {
-                    if let Some(v) = info.get(field) {
-                        if field != "_raw" {
-                            return Some(v.clone());
-                        }
-                    }
-                    if info.len() == 1 {
-                        if let Some(Value::Str(raw)) = info.get("_raw") {
-                            for part in raw.split(';') {
-                                if part.is_empty() {
-                                    continue;
-                                }
-                                if let Some((key, val)) = part.split_once('=') {
-                                    if key == field {
-                                        if val == "." {
-                                            return Some(Value::Nil);
-                                        } else if let Ok(n) = val.parse::<i64>() {
-                                            return Some(Value::Int(n));
-                                        } else if let Ok(f) = val.parse::<f64>() {
-                                            return Some(Value::Float(f));
-                                        } else {
-                                            return Some(Value::Str(val.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return None;
-                }
-            })
-        } else {
-            None
-        }
-    }
-
     fn record_field(v: &Value, field: &str) -> Option<Value> {
         match v {
             Value::Record(m) | Value::Map(m) => m.get(field).cloned(),
@@ -1167,92 +971,8 @@ fn builtin_count_where(args: Vec<Value>) -> Result<Value> {
     let op = require_str(&args[2], "count_where")?;
     let cmp_val = &args[3];
 
-    // Reuse field extraction and comparison from filter_by
-    fn variant_field_fast(v: &Value, field: &str) -> Option<Value> {
-        if let Value::Variant(variant_) = v {
-            let bl_core::value::VariantValue {
-                chrom,
-                pos,
-                ref_allele,
-                alt_allele,
-                filter,
-                info,
-                genotype,
-                ..
-            } = &**variant_;
-            Some(match field {
-                "chrom" => Value::Str(chrom.clone()),
-                "pos" => Value::Int(*pos),
-                "quality" | "qual" => variant_.quality_value(),
-                "filter" => Value::Str(filter.clone()),
-                "genotype" | "gt" if genotype.is_empty() => Value::Nil,
-                "genotype" | "gt" => Value::Str(genotype.clone()),
-                "is_het" | "is_hom_ref" | "is_hom_alt" => {
-                    use bl_core::value::Zygosity;
-                    let want = match field {
-                        "is_het" => Zygosity::Het,
-                        "is_hom_ref" => Zygosity::HomRef,
-                        _ => Zygosity::HomAlt,
-                    };
-                    Value::Bool(variant_.zygosity() == Some(want))
-                }
-                "is_snp" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    Value::Bool(ref_allele.len() == 1 && first_alt.len() == 1)
-                }
-                "is_indel" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    Value::Bool(ref_allele.len() != first_alt.len())
-                }
-                "variant_type" => {
-                    let first_alt = alt_allele.split(',').next().unwrap_or("");
-                    let t = if ref_allele.len() == 1 && first_alt.len() == 1 {
-                        "SNP"
-                    } else if ref_allele.len() != first_alt.len() {
-                        "INDEL"
-                    } else {
-                        "MNP"
-                    };
-                    Value::Str(t.to_string())
-                }
-                _ => {
-                    if let Some(v) = info.get(field) {
-                        if field != "_raw" {
-                            return Some(v.clone());
-                        }
-                    }
-                    if info.len() == 1 {
-                        if let Some(Value::Str(raw)) = info.get("_raw") {
-                            for part in raw.split(';') {
-                                if part.is_empty() {
-                                    continue;
-                                }
-                                if let Some((key, val)) = part.split_once('=') {
-                                    if key == field {
-                                        if val == "." {
-                                            return Some(Value::Nil);
-                                        } else if let Ok(n) = val.parse::<i64>() {
-                                            return Some(Value::Int(n));
-                                        } else if let Ok(f) = val.parse::<f64>() {
-                                            return Some(Value::Float(f));
-                                        } else {
-                                            return Some(Value::Str(val.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return None;
-                }
-            })
-        } else {
-            None
-        }
-    }
-
     fn get_field(v: &Value, field: &str) -> Option<Value> {
-        variant_field_fast(v, field).or_else(|| match v {
+        variant_field(v, field).or_else(|| match v {
             Value::Record(m) | Value::Map(m) => m.get(field).cloned(),
             _ => None,
         })
@@ -1322,31 +1042,173 @@ fn builtin_count_where(args: Vec<Value>) -> Result<Value> {
     Ok(Value::Int(count as i64))
 }
 
-/// variant_summary(variants) or variant_summary(variants, group_field)
-/// Single-pass summary: groups variants by field (default "chrom") and counts SNPs/indels.
-/// Returns Table with columns: group, total, snps, indels, mean_qual.
-/// Entirely native — no interpreter dispatch, no cloning.
-fn builtin_variant_summary(args: Vec<Value>) -> Result<Value> {
-    let items = match &args[0] {
-        Value::List(items) => items,
-        other => {
-            return Err(BioLangError::type_error(
-                format!(
-                    "variant_summary() requires List of Variants, got {}",
-                    other.type_of()
-                ),
-                None,
-            ))
-        }
-    };
+/// The kind of a variant, by its first ALT allele. `*`, a base an upstream
+/// deletion took away, is none of the first three.
+fn variant_kind(ref_allele: &str, alt_allele: &str) -> &'static str {
+    use bl_core::bio_core::VariantType;
+    let first_alt = alt_allele.split(',').next().unwrap_or("");
+    match bl_core::bio_core::vcf_ops::classify_variant(ref_allele, first_alt) {
+        VariantType::Snp => "SNP",
+        VariantType::Indel => "INDEL",
+        VariantType::Mnp => "MNP",
+        VariantType::Other => "OTHER",
+    }
+}
 
+/// A field of a Variant, by the names field access uses, or one of its INFO
+/// fields.
+fn variant_field(v: &Value, field: &str) -> Option<Value> {
+    if let Value::Variant(variant_) = v {
+        let bl_core::value::VariantValue {
+            chrom,
+            pos,
+            id,
+            ref_allele,
+            alt_allele,
+            filter,
+            info,
+            genotype,
+            ..
+        } = &**variant_;
+        Some(match field {
+            "chrom" => Value::Str(chrom.clone()),
+            "pos" => Value::Int(*pos),
+            "id" => Value::Str(id.clone()),
+            "ref_allele" | "ref" => Value::Str(ref_allele.clone()),
+            "alt_allele" | "alt" => Value::Str(alt_allele.clone()),
+            "quality" | "qual" => variant_.quality_value(),
+            "filter" => Value::Str(filter.clone()),
+            "genotype" | "gt" if genotype.is_empty() => Value::Nil,
+            "genotype" | "gt" => Value::Str(genotype.clone()),
+            "is_het" | "is_hom_ref" | "is_hom_alt" => {
+                use bl_core::value::Zygosity;
+                let want = match field {
+                    "is_het" => Zygosity::Het,
+                    "is_hom_ref" => Zygosity::HomRef,
+                    _ => Zygosity::HomAlt,
+                };
+                Value::Bool(variant_.zygosity() == Some(want))
+            }
+            "is_snp" => Value::Bool(variant_kind(ref_allele, alt_allele) == "SNP"),
+            "is_indel" => Value::Bool(variant_kind(ref_allele, alt_allele) == "INDEL"),
+            "variant_type" => Value::Str(variant_kind(ref_allele, alt_allele).to_string()),
+            _ => {
+                // Check direct info keys first
+                if let Some(v) = info.get(field) {
+                    if field != "_raw" {
+                        return Some(v.clone());
+                    }
+                }
+                // Lazy INFO: parse _raw and look up field
+                if info.len() == 1 {
+                    if let Some(Value::Str(raw)) = info.get("_raw") {
+                        for part in raw.split(';') {
+                            if part.is_empty() {
+                                continue;
+                            }
+                            if let Some((key, val)) = part.split_once('=') {
+                                if key == field {
+                                    if val == "." {
+                                        return Some(Value::Nil);
+                                    } else if let Ok(n) = val.parse::<i64>() {
+                                        return Some(Value::Int(n));
+                                    } else if let Ok(f) = val.parse::<f64>() {
+                                        return Some(Value::Float(f));
+                                    } else {
+                                        return Some(Value::Str(val.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        })
+    } else {
+        None
+    }
+}
+
+/// What the variant summaries read of one variant.
+struct VariantRow {
+    chrom: String,
+    kind: &'static str,
+    quality: Option<f64>,
+    group: Option<Value>,
+}
+
+/// The rows of a list of Variants, or of a table of them. `group` is the field
+/// to group by: a column, or an INFO field.
+fn variant_rows(value: &Value, group: &str, func: &str) -> Result<Vec<VariantRow>> {
+    let refuse = |got: String| {
+        BioLangError::type_error(
+            format!("{func}() requires a List of Variants or a VCF Table, got {got}"),
+            None,
+        )
+    };
+    match value {
+        Value::List(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Variant(variant) => Ok(VariantRow {
+                    chrom: variant.chrom.clone(),
+                    kind: variant_kind(&variant.ref_allele, &variant.alt_allele),
+                    quality: variant.quality,
+                    group: variant_field(item, group),
+                }),
+                other => Err(refuse(format!("a List holding {}", other.type_of()))),
+            })
+            .collect(),
+        Value::Table(table) => {
+            let (Some(reference), Some(alt)) = (table.vcf_col("ref"), table.vcf_col("alt")) else {
+                return Err(refuse("a Table without ref and alt columns".to_string()));
+            };
+            let chrom = table.vcf_col("chrom");
+            let qual = table.vcf_col("qual").or_else(|| table.col_index("quality"));
+            let group_col = table.vcf_col(group);
+            let info = table.vcf_col("info");
+            let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+            Ok(table
+                .rows
+                .iter()
+                .map(|row| VariantRow {
+                    chrom: chrom.map(|c| text(&row[c])).unwrap_or_default(),
+                    kind: variant_kind(&text(&row[reference]), &text(&row[alt])),
+                    quality: qual.and_then(|c| row[c].as_float()),
+                    group: match (group_col, info.map(|c| &row[c])) {
+                        (Some(c), _) => Some(row[c].clone()),
+                        (None, Some(raw @ Value::Str(_))) => {
+                            let raw = RecordMap::from([("_raw".to_string(), raw.clone())]);
+                            crate::value_fields::variant_info(&raw).get(group).cloned()
+                        }
+                        _ => None,
+                    },
+                })
+                .collect())
+        }
+        other => Err(refuse(other.type_of().to_string())),
+    }
+}
+
+/// variant_summary(variants) or variant_summary(variants, group_field)
+/// Groups variants by a field (default "chrom") and counts each kind.
+/// Returns a Table with columns group, total, snps, indels, mean_qual, other.
+fn builtin_variant_summary(args: Vec<Value>) -> Result<Value> {
     let group_field = if args.len() > 1 {
         require_str(&args[1], "variant_summary")?
     } else {
         "chrom".to_string()
     };
+    let variants = variant_rows(&args[0], &group_field, "variant_summary")?;
+    if !variants.is_empty() && variants.iter().all(|v| v.group.is_none()) {
+        return Err(BioLangError::type_error(
+            format!("variant_summary(): no variant has a field '{group_field}' to group by"),
+            None,
+        ));
+    }
 
-    // Single pass: accumulate stats per group
+    #[derive(Default)]
     struct GroupStats {
         total: i64,
         snps: i64,
@@ -1357,63 +1219,39 @@ fn builtin_variant_summary(args: Vec<Value>) -> Result<Value> {
     }
     // Groups in the order first seen, so that groups with equal totals keep
     // it: sorted out of a HashMap, they came in a different order each run.
-    let mut groups: Vec<(String, GroupStats)> = Vec::new();
-    let mut group_of: HashMap<String, usize> = HashMap::new();
-
-    for item in items.iter() {
-        if let Value::Variant(variant_) = item {
-            let bl_core::value::VariantValue {
-                chrom,
-                ref_allele,
-                alt_allele,
-                quality,
-                ..
-            } = &**variant_;
-            let key = match group_field.as_str() {
-                "chrom" => chrom.clone(),
-                _ => chrom.clone(), // Default to chrom for now
-            };
-            let at = *group_of.entry(key.clone()).or_insert_with(|| {
-                groups.push((
-                    key,
-                    GroupStats {
-                        total: 0,
-                        snps: 0,
-                        indels: 0,
-                        qual_sum: 0.0,
-                        qual_count: 0,
-                    },
-                ));
-                groups.len() - 1
-            });
-            let stats = &mut groups[at].1;
-            stats.total += 1;
-            if let Some(q) = quality {
-                stats.qual_sum += q;
-                stats.qual_count += 1;
-            }
-            let first_alt = alt_allele.split(',').next().unwrap_or("");
-            if ref_allele.len() == 1 && first_alt.len() == 1 {
-                stats.snps += 1;
-            } else {
-                stats.indels += 1;
-            }
+    // A variant without the field is counted in a group of its own, nil.
+    let mut groups: Vec<(Option<String>, GroupStats)> = Vec::new();
+    let mut group_of: HashMap<Option<String>, usize> = HashMap::new();
+    for variant in variants {
+        let key = match variant.group {
+            None | Some(Value::Nil) => None,
+            Some(value) => Some(value.to_string()),
+        };
+        let at = *group_of.entry(key.clone()).or_insert_with(|| {
+            groups.push((key, GroupStats::default()));
+            groups.len() - 1
+        });
+        let stats = &mut groups[at].1;
+        stats.total += 1;
+        if let Some(q) = variant.quality {
+            stats.qual_sum += q;
+            stats.qual_count += 1;
+        }
+        match variant.kind {
+            "SNP" => stats.snps += 1,
+            "INDEL" => stats.indels += 1,
+            _ => {}
         }
     }
 
-    // Build result Table sorted by total descending
-    let columns = vec![
-        "group".to_string(),
-        "total".to_string(),
-        "snps".to_string(),
-        "indels".to_string(),
-        "mean_qual".to_string(),
-    ];
-    let mut rows: Vec<Vec<Value>> = groups
+    // Largest first.
+    groups.sort_by_key(|(_, stats)| std::cmp::Reverse(stats.total));
+    let columns = ["group", "total", "snps", "indels", "mean_qual", "other"];
+    let rows = groups
         .into_iter()
         .map(|(key, stats)| {
             vec![
-                Value::Str(key),
+                key.map_or(Value::Nil, Value::Str),
                 Value::Int(stats.total),
                 Value::Int(stats.snps),
                 Value::Int(stats.indels),
@@ -1422,57 +1260,34 @@ fn builtin_variant_summary(args: Vec<Value>) -> Result<Value> {
                 } else {
                     Value::Nil
                 },
+                Value::Int(stats.total - stats.snps - stats.indels),
             ]
         })
         .collect();
-    rows.sort_by(|a, b| {
-        let ta = if let Value::Int(n) = &a[1] { *n } else { 0 };
-        let tb = if let Value::Int(n) = &b[1] { *n } else { 0 };
-        tb.cmp(&ta)
-    });
-
-    Ok(Value::Table(Table::new(columns, rows)))
+    Ok(Value::Table(Table::new(
+        columns.iter().map(|c| c.to_string()).collect(),
+        rows,
+    )))
 }
 
 // ── classify_variants(variants) → List<Record{chrom, variant_type}> ──
 // Native variant classification avoiding interpreter dispatch per element.
 
 fn builtin_classify_variants(args: Vec<Value>) -> Result<Value> {
-    let items = match &args[0] {
-        Value::List(items) => items,
-        other => {
-            return Err(BioLangError::type_error(
-                format!(
-                    "classify_variants() requires List of Variants, got {}",
-                    other.type_of()
-                ),
-                None,
-            ))
-        }
-    };
-
-    let mut result = Vec::with_capacity(items.len());
-    for item in items.iter() {
-        if let Value::Variant(variant_) = item {
-            let bl_core::value::VariantValue {
-                chrom,
-                ref_allele,
-                alt_allele,
-                ..
-            } = &**variant_;
-            let first_alt = alt_allele.split(',').next().unwrap_or("");
-            let vtype = if ref_allele.len() == 1 && first_alt.len() == 1 {
-                "SNP"
-            } else {
-                "INDEL"
-            };
+    let variants = variant_rows(&args[0], "chrom", "classify_variants")?;
+    let labelled: Vec<Value> = variants
+        .into_iter()
+        .map(|variant| {
             let mut rec = RecordMap::with_capacity(2);
-            rec.insert("chrom".to_string(), Value::Str(chrom.clone()));
-            rec.insert("variant_type".to_string(), Value::Str(vtype.to_string()));
-            result.push(Value::Record((rec).into()));
-        }
-    }
-    Ok(Value::List((result).into()))
+            rec.insert("chrom".to_string(), Value::Str(variant.chrom));
+            rec.insert(
+                "variant_type".to_string(),
+                Value::Str(variant.kind.to_string()),
+            );
+            Value::Record(rec.into())
+        })
+        .collect();
+    Ok(Value::List(labelled.into()))
 }
 
 // ── drop_cols(table, col1, col2, ...) ────────────────────────────────
@@ -1542,6 +1357,7 @@ fn builtin_from_records(args: Vec<Value>) -> Result<Value> {
             .iter()
             .map(|c| map.get(c).cloned().unwrap_or(Value::Nil))
             .collect();
+        bl_core::memory::room(&mut rows, "the result")?;
         rows.push(row);
     }
     Ok(Value::Table(Table::new(columns, rows)))
@@ -1553,14 +1369,7 @@ fn builtin_from_records(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_head(args: Vec<Value>) -> Result<Value> {
     let table = require_table(&args[0], "head")?;
-    let n = if args.len() > 1 {
-        match &args[1] {
-            Value::Int(n) => *n as usize,
-            _ => 5,
-        }
-    } else {
-        5
-    };
+    let n = crate::arguments::whole_or(args.get(1), 5, "head", "n")?;
     let rows = table.rows.iter().take(n).cloned().collect();
     Ok(Value::Table(
         Table::new(table.columns.clone(), rows).with_meta(table.meta.clone()),
@@ -1569,14 +1378,7 @@ fn builtin_head(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_tail(args: Vec<Value>) -> Result<Value> {
     let table = require_table(&args[0], "tail")?;
-    let n = if args.len() > 1 {
-        match &args[1] {
-            Value::Int(n) => *n as usize,
-            _ => 5,
-        }
-    } else {
-        5
-    };
+    let n = crate::arguments::whole_or(args.get(1), 5, "tail", "n")?;
     let skip = table.num_rows().saturating_sub(n);
     let rows = table.rows.iter().skip(skip).cloned().collect();
     Ok(Value::Table(
@@ -1589,14 +1391,8 @@ fn builtin_tail(args: Vec<Value>) -> Result<Value> {
 fn builtin_slice(args: Vec<Value>) -> Result<Value> {
     let table = require_table(&args[0], "slice")?;
     let nrows = table.num_rows();
-    let start = match &args[1] {
-        Value::Int(n) => (*n as usize).min(nrows),
-        _ => 0,
-    };
-    let end = match &args[2] {
-        Value::Int(n) => (*n as usize).min(nrows),
-        _ => nrows,
-    };
+    let start = crate::arguments::whole_or(args.get(1), 0, "slice", "start")?.min(nrows);
+    let end = crate::arguments::whole_or(args.get(2), nrows, "slice", "end")?.min(nrows);
     // Clamp so start never exceeds end (handles reversed or out-of-range arguments).
     let end = end.max(start);
     let rows = table.rows[start..end].to_vec();
@@ -1793,6 +1589,7 @@ fn builtin_describe(args: Vec<Value>) -> Result<Value> {
         } else {
             "mixed"
         };
+        bl_core::memory::room(&mut out_rows, "the result")?;
         out_rows.push(vec![
             Value::Str(col.clone()),
             Value::Str(dtype.into()),
@@ -1865,6 +1662,7 @@ fn builtin_bind_cols(args: Vec<Value>) -> Result<Value> {
         for data in &col_data {
             row.extend(data[i].clone());
         }
+        bl_core::memory::room(&mut rows, "the result")?;
         rows.push(row);
     }
     Ok(Value::Table(Table::new(all_cols, rows)))
@@ -1903,6 +1701,7 @@ fn builtin_cross_join(args: Vec<Value>) -> Result<Value> {
         for rrow in right.rows.iter() {
             let mut row = lrow.clone();
             row.extend(rrow.clone());
+            bl_core::memory::room(&mut out_rows, "the result")?;
             out_rows.push(row);
         }
     }
@@ -1992,10 +1791,14 @@ fn builtin_explode(args: Vec<Value>) -> Result<Value> {
                 for item in items.iter() {
                     let mut new_row = row.clone();
                     new_row[ci] = item.clone();
+                    bl_core::memory::room(&mut out_rows, "the result")?;
                     out_rows.push(new_row);
                 }
             }
-            _ => out_rows.push(row.clone()),
+            _ => {
+                bl_core::memory::room(&mut out_rows, "the result")?;
+                out_rows.push(row.clone());
+            }
         }
     }
     Ok(Value::Table(Table::new(table.columns.clone(), out_rows)))
@@ -2602,149 +2405,6 @@ fn builtin_group_stats(args: Vec<Value>) -> Result<Value> {
     Ok(Value::List((results).into()))
 }
 
-// ── CSV/TSV I/O ─────────────────────────────────────────────────────
-
-fn builtin_read_delimited(args: Vec<Value>, delim: char) -> Result<Value> {
-    let path = require_str(&args[0], if delim == ',' { "csv" } else { "tsv" })?;
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("cannot read file '{path}': {e}"),
-            None,
-        )
-    })?;
-
-    let mut lines = content.lines();
-
-    // Parse header
-    let header_line = lines
-        .next()
-        .ok_or_else(|| BioLangError::runtime(ErrorKind::TypeError, "empty file", None))?;
-    let columns: Vec<String> = parse_delimited_line(header_line, delim)
-        .into_iter()
-        .map(|s| s.to_string())
-        .collect();
-
-    // Parse rows with type inference
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let fields = parse_delimited_line(line, delim);
-        let row: Vec<Value> = fields.into_iter().map(infer_value).collect();
-        rows.push(row);
-    }
-
-    Ok(Value::Table(Table::new(columns, rows)))
-}
-
-/// Parse a delimited line, handling quoted fields.
-fn parse_delimited_line(line: &str, delim: char) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    // Escaped quote
-                    current.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                current.push(c);
-            }
-        } else if c == '"' {
-            in_quotes = true;
-        } else if c == delim {
-            fields.push(current.clone());
-            current.clear();
-        } else {
-            current.push(c);
-        }
-    }
-    fields.push(current);
-    fields
-}
-
-/// Infer a Value type from a string field: Int > Float > Bool > Str.
-fn infer_value(s: String) -> Value {
-    if s.is_empty() || s == "NA" || s == "na" || s == "." {
-        return Value::Nil;
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        return Value::Int(n);
-    }
-    if let Ok(f) = s.parse::<f64>() {
-        return Value::Float(f);
-    }
-    match s.as_str() {
-        "true" | "TRUE" | "True" => Value::Bool(true),
-        "false" | "FALSE" | "False" => Value::Bool(false),
-        _ => Value::Str(s),
-    }
-}
-
-fn builtin_write_delimited(args: Vec<Value>, delim: char) -> Result<Value> {
-    let table = require_table(
-        &args[0],
-        if delim == ',' {
-            "write_csv"
-        } else {
-            "write_tsv"
-        },
-    )?;
-    let path = require_str(
-        &args[1],
-        if delim == ',' {
-            "write_csv"
-        } else {
-            "write_tsv"
-        },
-    )?;
-    let d = if delim == ',' { "," } else { "\t" };
-
-    let mut output = String::new();
-    // Header
-    output.push_str(&table.columns.join(d));
-    output.push('\n');
-    // Rows
-    for row in table.rows.iter() {
-        let fields: Vec<String> = row.iter().map(|v| format_csv_value(v, delim)).collect();
-        output.push_str(&fields.join(d));
-        output.push('\n');
-    }
-
-    std::fs::write(&path, &output).map_err(|e| {
-        BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("cannot write file '{path}': {e}"),
-            None,
-        )
-    })?;
-
-    Ok(Value::Nil)
-}
-
-fn format_csv_value(val: &Value, delim: char) -> String {
-    match val {
-        Value::Nil => String::new(),
-        Value::Str(s) => {
-            if s.contains(delim) || s.contains('"') || s.contains('\n') {
-                format!("\"{}\"", s.replace('"', "\"\""))
-            } else {
-                s.clone()
-            }
-        }
-        other => format!("{other}"),
-    }
-}
-
 // ── Join operations ─────────────────────────────────────────────────
 
 fn builtin_inner_join(args: Vec<Value>) -> Result<Value> {
@@ -2867,10 +2527,14 @@ fn key_join(args: Vec<Value>, func: &str, kind: JoinKind) -> Result<Value> {
             match join_key(&rrow[right_ki]).and_then(|k| left_index.get(&k)) {
                 Some(matches) => {
                     for &li in matches {
+                        bl_core::memory::room(&mut out_rows, "the result")?;
                         out_rows.push(joined(&left.rows[li], rrow));
                     }
                 }
-                None => out_rows.push(right_only(rrow)),
+                None => {
+                    bl_core::memory::room(&mut out_rows, "the result")?;
+                    out_rows.push(right_only(rrow));
+                }
             }
         }
     } else {
@@ -2880,17 +2544,22 @@ fn key_join(args: Vec<Value>, func: &str, kind: JoinKind) -> Result<Value> {
             match join_key(&lrow[left_ki]).and_then(|k| right_index.get(&k)) {
                 Some(matches) => {
                     for &ri in matches {
+                        bl_core::memory::room(&mut out_rows, "the result")?;
                         out_rows.push(joined(lrow, &right.rows[ri]));
                         right_matched[ri] = true;
                     }
                 }
-                None if kind != JoinKind::Inner => out_rows.push(left_only(lrow)),
+                None if kind != JoinKind::Inner => {
+                    bl_core::memory::room(&mut out_rows, "the result")?;
+                    out_rows.push(left_only(lrow));
+                }
                 None => {}
             }
         }
         if kind == JoinKind::Outer {
             for (ri, rrow) in right.rows.iter().enumerate() {
                 if !right_matched[ri] {
+                    bl_core::memory::room(&mut out_rows, "the result")?;
                     out_rows.push(right_only(rrow));
                 }
             }
@@ -2948,6 +2617,7 @@ fn builtin_pivot_longer(args: Vec<Value>) -> Result<Value> {
             let mut new_row: Vec<Value> = id_indices.iter().map(|&i| row[i].clone()).collect();
             new_row.push(Value::Str(pname.clone()));
             new_row.push(row[*pi].clone());
+            bl_core::memory::room(&mut out_rows, "the result")?;
             out_rows.push(new_row);
         }
     }
@@ -3017,6 +2687,7 @@ fn builtin_pivot_wider(args: Vec<Value>) -> Result<Value> {
         for col_name in &new_col_names {
             row.push(name_vals.get(col_name).cloned().unwrap_or(Value::Nil));
         }
+        bl_core::memory::room(&mut out_rows, "the result")?;
         out_rows.push(row);
     }
 
@@ -3090,6 +2761,7 @@ fn coerce_to_table(val: &Value, func: &str) -> Result<Table> {
                     .iter()
                     .map(|c| map.get(c).cloned().unwrap_or(Value::Nil))
                     .collect();
+                bl_core::memory::room(&mut rows, "the result")?;
                 rows.push(row);
             }
             Ok(Table::new(columns, rows))
@@ -3223,6 +2895,7 @@ fn builtin_bio_join(args: Vec<Value>) -> Result<Value> {
                 for &i in &right_col_indices {
                     new_row.push(rrow[i].clone());
                 }
+                bl_core::memory::room(&mut out_rows, "the result")?;
                 out_rows.push(new_row);
             }
         } else if join_type == "left" || join_type == "outer" {
@@ -3230,6 +2903,7 @@ fn builtin_bio_join(args: Vec<Value>) -> Result<Value> {
             for _ in 0..right_fill_count {
                 new_row.push(Value::Nil);
             }
+            bl_core::memory::room(&mut out_rows, "the result")?;
             out_rows.push(new_row);
         }
         // inner/right: skip unmatched left rows
@@ -3252,6 +2926,7 @@ fn builtin_bio_join(args: Vec<Value>) -> Result<Value> {
                 for &i in &right_col_indices {
                     new_row.push(rrow[i].clone());
                 }
+                bl_core::memory::room(&mut out_rows, "the result")?;
                 out_rows.push(new_row);
             }
         }
@@ -3290,9 +2965,9 @@ fn extract_bed_intervals(table: &Table) -> Option<Vec<(String, i64, i64, usize)>
         .iter()
         .enumerate()
         .filter_map(|(ri, row)| {
-            let chrom = match &row[chrom_ci] {
-                Value::Str(s) => s.clone(),
-                other => format!("{other}"),
+            let chrom = match row[chrom_ci].as_name() {
+                Some(name) => name.into_owned(),
+                None => format!("{}", row[chrom_ci]),
             };
             let start = match &row[start_ci] {
                 Value::Int(n) => *n,
@@ -3311,32 +2986,29 @@ fn extract_bed_intervals(table: &Table) -> Option<Vec<(String, i64, i64, usize)>
     Some(intervals)
 }
 
-fn chromosome_names(table: &Table) -> std::collections::BTreeSet<&str> {
-    let Some(column) = table
+fn chromosome_names(table: &Table) -> Vec<std::borrow::Cow<'_, str>> {
+    table
         .columns
         .iter()
         .position(|c| c == "chrom" || c == "chr")
-    else {
-        return Default::default();
-    };
-    table
-        .rows
-        .iter()
-        .filter_map(|row| match &row[column] {
-            Value::Str(name) => Some(name.as_str()),
-            _ => None,
+        .map_or(Vec::new(), |column| {
+            table
+                .rows
+                .iter()
+                .filter_map(|row| row[column].as_name())
+                .collect()
         })
-        .collect()
 }
 
 /// `chr1` on one side and `1` on the other overlap nothing, and say nothing.
 /// Called once both tables are known to be interval tables, so a table that
 /// is about to be refused is not warned about first.
 fn warn_chromosome_names(func: &str, a: &Table, b: &Table) {
+    let (a, b) = (chromosome_names(a), chromosome_names(b));
     if let Some(warning) = bl_core::bio_core::chrom_names::name_mismatch(
         func,
-        &chromosome_names(a),
-        &chromosome_names(b),
+        &a.iter().map(|name| name.as_ref()).collect(),
+        &b.iter().map(|name| name.as_ref()).collect(),
     ) {
         bl_core::warnings::warn_once(&warning);
     }
@@ -3427,6 +3099,7 @@ fn builtin_bed_intersect(args: Vec<Value>) -> Result<Value> {
                     row.push(Value::Int(ov_start));
                     row.push(Value::Int(ov_end));
                     row.push(Value::Int(ov_len));
+                    bl_core::memory::room(&mut out_rows, "the result")?;
                     out_rows.push(row);
                 }
             }
@@ -3492,6 +3165,7 @@ fn builtin_bed_subtract(args: Vec<Value>) -> Result<Value> {
 
         if masks.is_empty() {
             // Nothing to subtract — keep the row as-is
+            bl_core::memory::room(&mut out_rows, "the result")?;
             out_rows.push(base_row.clone());
             continue;
         }
@@ -3517,6 +3191,7 @@ fn builtin_bed_subtract(args: Vec<Value>) -> Result<Value> {
                 let mut row = base_row.clone();
                 row[start_ci] = Value::Int(cursor);
                 row[end_ci] = Value::Int(*ms);
+                bl_core::memory::room(&mut out_rows, "the result")?;
                 out_rows.push(row);
             }
             cursor = cursor.max(*me);
@@ -3526,6 +3201,7 @@ fn builtin_bed_subtract(args: Vec<Value>) -> Result<Value> {
             let mut row = base_row.clone();
             row[start_ci] = Value::Int(cursor);
             row[end_ci] = Value::Int(*a_end);
+            bl_core::memory::room(&mut out_rows, "the result")?;
             out_rows.push(row);
         }
         // If cursor >= a_end the interval was fully covered — emit nothing
@@ -3596,6 +3272,7 @@ fn builtin_bed_merge(args: Vec<Value>) -> Result<Value> {
         let mut row = a.rows[first_ri].clone();
         row[start_ci] = Value::Int(cur_start);
         row[end_ci] = Value::Int(cur_end);
+        bl_core::memory::room(&mut out_rows, "the result")?;
         out_rows.push(row);
         i = j;
     }
@@ -3754,10 +3431,15 @@ fn builtin_rank_col(args: Vec<Value>) -> Result<Value> {
 
     let n = table.num_rows();
     // Build sorted index
-    let mut order: Vec<usize> = (0..n).collect();
+    // Missing values are left out of the ranking and stay missing, as in
+    // rank().
+    let mut order: Vec<usize> = (0..n)
+        .filter(|&row| !matches!(table.rows[row][ci], Value::Nil))
+        .collect();
     order.sort_by(|&a, &b| val_cmp(&table.rows[a][ci], &table.rows[b][ci]));
 
-    let mut ranks = vec![0.0f64; n];
+    let n = order.len();
+    let mut ranks = vec![Value::Nil; table.num_rows()];
     let mut i = 0;
     while i < n {
         // Find run of equal values
@@ -3770,13 +3452,13 @@ fn builtin_rank_col(args: Vec<Value>) -> Result<Value> {
         }
         // Assign ranks based on method (1-based)
         for k in i..j {
-            ranks[order[k]] = match method.as_str() {
+            ranks[order[k]] = Value::Float(match method.as_str() {
                 "average" => (i + j) as f64 / 2.0 + 0.5, // average of 1-based positions i+1..j
                 "min" => (i + 1) as f64,
                 "max" => j as f64,
                 "first" => (i + 1 + (k - i)) as f64, // sequential assignment
                 _ => (i + j) as f64 / 2.0 + 0.5,
-            };
+            });
         }
         i = j;
     }
@@ -3784,8 +3466,8 @@ fn builtin_rank_col(args: Vec<Value>) -> Result<Value> {
     let mut cols = table.columns.clone();
     cols.push(format!("{col_name}_rank"));
     let mut rows = table.rows.to_vec();
-    for (i, row) in rows.iter_mut().enumerate() {
-        row.push(Value::Float(ranks[i]));
+    for (row, rank) in rows.iter_mut().zip(ranks) {
+        row.push(rank);
     }
     Ok(Value::Table(Table::new(cols, rows)))
 }
@@ -3846,17 +3528,22 @@ fn builtin_unnest(args: Vec<Value>) -> Result<Value> {
                     // Keep row with Nil for the list column
                     let mut new_row = row.clone();
                     new_row[ci] = Value::Nil;
+                    bl_core::memory::room(&mut out_rows, "the result")?;
                     out_rows.push(new_row);
                 } else {
                     for item in items.iter() {
                         let mut new_row = row.clone();
                         new_row[ci] = item.clone();
+                        bl_core::memory::room(&mut out_rows, "the result")?;
                         out_rows.push(new_row);
                     }
                 }
             }
             // Non-list values: keep as-is (treat as single element)
-            _ => out_rows.push(row.clone()),
+            _ => {
+                bl_core::memory::room(&mut out_rows, "the result")?;
+                out_rows.push(row.clone());
+            }
         }
     }
 
@@ -3944,6 +3631,7 @@ fn builtin_bed_closest(args: Vec<Value>) -> Result<Value> {
             }
             row.push(Value::Nil);
         }
+        bl_core::memory::room(&mut out_rows, "the result")?;
         out_rows.push(row);
     }
 

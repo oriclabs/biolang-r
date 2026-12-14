@@ -3,6 +3,7 @@
 //! Functions: guide_counts, lfc_guides, mageck_score, essential_genes,
 //! guide_gc, crispr_qc.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use std::collections::HashMap;
 
 use bl_core::error::{BioLangError, ErrorKind, Result};
@@ -69,14 +70,6 @@ fn require_str<'a>(val: &'a Value, func: &str) -> Result<&'a str> {
             format!("{func}() requires Str"),
             None,
         )),
-    }
-}
-
-fn to_f64(v: &Value) -> f64 {
-    match v {
-        Value::Float(f) => *f,
-        Value::Int(n) => *n as f64,
-        _ => 0.0,
     }
 }
 
@@ -178,7 +171,7 @@ fn normalised_means(
                     .zip(&log_means)
                     .map(|(&r, &log_mean)| (v[r].ln() - log_mean).exp())
                     .collect();
-                ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                ratios.sort_by(|a, b| a.order(b));
                 let mid = ratios.len() / 2;
                 if ratios.len() % 2 == 1 {
                     ratios[mid]
@@ -326,11 +319,7 @@ fn builtin_mageck_score(args: Vec<Value>) -> Result<Value> {
 
     // Rank LFC ascending (index of sorted order)
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        lfc_vec[a]
-            .partial_cmp(&lfc_vec[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    order.sort_by(|&a, &b| lfc_vec[a].order(&lfc_vec[b]));
     // 1-based ranks; guides with the same fold change share the mean of the
     // ranks they span, so the score does not depend on row order.
     let mut ranks = vec![0.0f64; n];
@@ -396,8 +385,7 @@ fn builtin_mageck_score(args: Vec<Value>) -> Result<Value> {
             _ => f64::MAX,
         };
         // Equal scores in gene-name order, not hash order.
-        ra.partial_cmp(&rb)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        ra.order(&rb)
             .then_with(|| a[0].to_string().cmp(&b[0].to_string()))
     });
 
@@ -467,22 +455,17 @@ fn builtin_crispr_qc(args: Vec<Value>) -> Result<Value> {
         .map(|row| {
             sample_cols
                 .iter()
-                .map(|&ci| {
-                    if ci < row.len() {
-                        to_f64(&row[ci])
-                    } else {
-                        0.0
-                    }
-                })
+                .filter_map(|&ci| row.get(ci))
+                .map(|count| bl_core::bio_rows::known_cell(count, "crispr_qc"))
                 .sum()
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let zero_count_guides = totals.iter().filter(|&&t| t == 0.0).count() as i64;
 
     // Gini coefficient
     let mut sorted_totals = totals.clone();
-    sorted_totals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted_totals.sort_by(|a, b| a.order(b));
     let n = sorted_totals.len() as f64;
     let sum_x: f64 = sorted_totals.iter().sum();
     let gini = if sum_x == 0.0 || n == 0.0 {

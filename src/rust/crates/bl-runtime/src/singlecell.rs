@@ -8,7 +8,9 @@
 //! spatial_neighbors, spatial_moransi, reference_classify, pseudobulk_aggregate,
 //! wnn_graph, velocity_estimate.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
+use bl_core::line_reader::{columns as columns_of, whole, Line, LineReader};
 use bl_core::sparse_matrix::SparseMatrix;
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, Table, Value};
@@ -1184,7 +1186,10 @@ fn require_matrix(val: &Value, func: &str) -> Result<Vec<Vec<f64>>> {
 /// mathematical working representation is dense.
 fn require_dense_matrix(val: &Value, func: &str) -> Result<Vec<Vec<f64>>> {
     match val {
-        Value::SparseMatrix(matrix) => Ok(matrix.to_dense()),
+        Value::SparseMatrix(matrix) => {
+            bl_core::memory::ensure_matrix(matrix.nrow, matrix.ncol, "a dense copy")?;
+            Ok(matrix.to_dense())
+        }
         other => require_matrix(other, func),
     }
 }
@@ -2006,9 +2011,31 @@ fn builtin_sc_pca(args: Vec<Value>) -> Result<Value> {
     }
     if matches!(opts.get("solver"), Some(Value::Str(name)) if name.eq_ignore_ascii_case("lanczos"))
     {
-        return builtin_sc_pca_matrix_lanczos(&matrix, requested, center, &opts);
+        return builtin_sc_pca_matrix_lanczos(&matrix, requested, center, &opts, false);
     }
-    builtin_sc_pca_matrix(&matrix, requested, center)
+    // The block solver settles in a few sweeps or, on the nearly flat spectrum
+    // of real single-cell data, not within any ceiling worth waiting for: on
+    // PBMC 3k with 30 components it stopped after 50 with its last components
+    // well outside the right subspace. Lanczos finishes there in the same
+    // time, but refuses small and rank-deficient matrices, which the block
+    // solver handles exactly. So each does the part it is good at.
+    let quick = builtin_sc_pca_matrix(&matrix, requested, center, PCA_QUICK_SWEEPS)?;
+    if pca_converged(&quick) {
+        return Ok(quick);
+    }
+    match builtin_sc_pca_matrix_lanczos(&matrix, requested, center, &RecordMap::new(), true) {
+        Ok(finished) if pca_converged(&finished) => Ok(finished),
+        _ => builtin_sc_pca_matrix(&matrix, requested, center, PCA_MAX_SWEEPS),
+    }
+}
+
+/// Sweeps of the block solver before sc_pca() hands over to Lanczos.
+const PCA_QUICK_SWEEPS: usize = 15;
+/// The ceiling of the block solver where nothing takes over from it.
+const PCA_MAX_SWEEPS: usize = 50;
+
+fn pca_converged(pca: &Value) -> bool {
+    matches!(pca, Value::Record(fields) if matches!(fields.get("converged"), Some(Value::Bool(true))))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2160,15 +2187,15 @@ fn builtin_sc_pca_matrix_external(
     ))
 }
 
-/// Direct-matrix truncated SVD compatibility path. This is opt-in because the
-/// ordinary block PCA is faster and needs no random start; the restarted
-/// Lanczos path exists for workflows that must reproduce an IRLBA-style
-/// stopping point rather than the more fully converged principal subspace.
+/// Direct-matrix truncated SVD. `solver: "lanczos"` asks for it, to reproduce
+/// an IRLBA-style stopping point, and sc_pca() uses it where the block solver
+/// has not converged. `orient` gives the components the block solver's signs.
 fn builtin_sc_pca_matrix_lanczos(
     matrix: &SingleCellMatrix<'_>,
     requested: usize,
     center: bool,
     opts: &RecordMap,
+    orient: bool,
 ) -> Result<Value> {
     let (n_cells, n_genes) = matrix.dimensions();
     let n_components = requested.min(n_genes).min(n_cells.saturating_sub(1));
@@ -2255,7 +2282,7 @@ fn builtin_sc_pca_matrix_lanczos(
             .collect();
         (columns, false)
     };
-    let (left, loadings, singular, _, iterations, converged) = restarted_lanczos_svd_with(
+    let (mut left, mut loadings, singular, _, iterations, converged) = restarted_lanczos_svd_with(
         n_cells,
         n_genes,
         n_genes,
@@ -2268,6 +2295,19 @@ fn builtin_sc_pca_matrix_lanczos(
         forward,
         reverse,
     )?;
+    if orient {
+        for component in 0..singular.len() {
+            let pivot = loadings
+                .iter()
+                .map(|row| row[component])
+                .fold(0.0f64, |acc, v| if v.abs() > acc.abs() { v } else { acc });
+            if pivot < 0.0 {
+                for row in loadings.iter_mut().chain(left.iter_mut()) {
+                    row[component] = -row[component];
+                }
+            }
+        }
+    }
     let scores: Vec<Vec<f64>> = left
         .into_iter()
         .map(|row| {
@@ -2361,6 +2401,7 @@ fn builtin_sc_pca_matrix(
     matrix: &SingleCellMatrix<'_>,
     requested: usize,
     center: bool,
+    sweep_ceiling: usize,
 ) -> Result<Value> {
     let (n_cells, n_genes) = matrix.dimensions();
     let n_components = requested.min(n_genes).min(n_cells.saturating_sub(1));
@@ -2419,7 +2460,7 @@ fn builtin_sc_pca_matrix(
     let max_sweeps: usize = std::env::var("BIOLANG_PCA_MAX_SWEEPS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(50);
+        .unwrap_or(sweep_ceiling);
     const OVERSAMPLE: usize = 10;
 
     let block_width = (n_components + OVERSAMPLE).min(n_genes).min(n_cells);
@@ -3462,7 +3503,7 @@ impl HvgStats {
             .enumerate()
             .map(|(position, &gene)| (gene, self.normalised[position]))
             .collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| a.1.order_down(&b.1));
         ranked
             .into_iter()
             .take(n.min(self.means.len()))
@@ -3556,7 +3597,7 @@ fn loess_at(points: &[(f64, f64)], x: f64, span: f64) -> f64 {
         .enumerate()
         .map(|(i, (px, _))| ((px - x).abs(), i))
         .collect();
-    distances.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    distances.sort_by(|a, b| a.0.order(&b.0));
     let bandwidth = distances[window - 1].0.max(1e-12);
 
     // Weighted least squares on [1, dx, dx^2] via normal equations.
@@ -3596,12 +3637,7 @@ fn loess_at(points: &[(f64, f64)], x: f64, span: f64) -> f64 {
 /// Gauss-Jordan on a 3x3 system, returning the intercept (the fit at dx = 0).
 fn solve3(a: &mut [[f64; 3]; 3], b: &mut [f64; 3]) -> Option<f64> {
     for col in 0..3 {
-        let pivot = (col..3).max_by(|&r1, &r2| {
-            a[r1][col]
-                .abs()
-                .partial_cmp(&a[r2][col].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        let pivot = (col..3).max_by(|&r1, &r2| a[r1][col].abs().order(&a[r2][col].abs()))?;
         if a[pivot][col].abs() < 1e-12 {
             return None;
         }
@@ -3677,7 +3713,7 @@ fn builtin_highly_variable_genes(args: Vec<Value>) -> Result<Value> {
             .collect();
         let scores = vst_standardised_variance(&means, &variances, &columns, n_cells);
         let mut ranked: Vec<(usize, f64)> = scores.iter().copied().enumerate().collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| a.1.order_down(&b.1));
         let indices: Vec<Value> = ranked
             .into_iter()
             .take(n_hvg.min(scores.len()))
@@ -3775,11 +3811,7 @@ pub(crate) fn hvg_statistics(value: &Value, who: &str) -> Result<HvgStats> {
     // Equal-count bins over mean expression, so every bin has enough genes to
     // give a meaningful spread.
     let mut by_mean: Vec<usize> = (0..expressed.len()).collect();
-    by_mean.sort_by(|&a, &b| {
-        means[expressed[a]]
-            .partial_cmp(&means[expressed[b]])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    by_mean.sort_by(|&a, &b| means[expressed[a]].order(&means[expressed[b]]));
 
     let mut normalised = vec![0.0_f64; expressed.len()];
     let bin_size = by_mean.len().div_ceil(N_BINS).max(1);
@@ -5250,7 +5282,7 @@ fn pca_projection_parts_from_matrix(
     dimensions: usize,
     func: &str,
 ) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>)> {
-    let pca = builtin_sc_pca_matrix(matrix, dimensions, true)?;
+    let pca = builtin_sc_pca_matrix(matrix, dimensions, true, PCA_MAX_SWEEPS)?;
     let scores = record_matrix(&pca, "scores", func)?;
     let loadings = record_matrix(&pca, "loadings", func)?;
     let means = match &pca {
@@ -6453,7 +6485,11 @@ where
             let take = (span * stride).min(rest.len());
             let (head, tail) = rest.split_at_mut(take);
             let body = &body;
-            scope.spawn(move || body(first, head));
+            let starved = bl_core::bio_core::starved::current();
+            scope.spawn(move || {
+                starved.install();
+                body(first, head)
+            });
             first += take / stride;
             rest = tail;
         }
@@ -6773,12 +6809,7 @@ fn solve_multi(a: &mut [Vec<f64>], b: &mut [Vec<f64>]) -> Option<Vec<Vec<f64>>> 
     let width = b.first().map(|row| row.len())?;
     for column in 0..n {
         let pivot = (column..n)
-            .max_by(|&x, &y| {
-                a[x][column]
-                    .abs()
-                    .partial_cmp(&a[y][column].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|&x, &y| a[x][column].abs().order(&a[y][column].abs()))
             .unwrap_or(column);
         if a[pivot][column].abs() < 1e-12 {
             // Singular: a batch absent from this cluster contributes nothing,
@@ -7026,18 +7057,8 @@ fn builtin_find_all_markers(args: Vec<Value>) -> Result<Value> {
     order.sort_by(|&a, &b| {
         rank[&found[a].cluster]
             .cmp(&rank[&found[b].cluster])
-            .then_with(|| {
-                found[a]
-                    .p_value
-                    .partial_cmp(&found[b].p_value)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| {
-                found[b]
-                    .avg_log2fc
-                    .partial_cmp(&found[a].avg_log2fc)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .then_with(|| found[a].p_value.order(&found[b].p_value))
+            .then_with(|| found[b].avg_log2fc.order(&found[a].avg_log2fc))
     });
 
     let rows: Vec<Value> = order
@@ -7583,7 +7604,7 @@ fn builtin_sc_umap(args: Vec<Value>) -> Result<Value> {
 fn builtin_knn_graph(args: Vec<Value>) -> Result<Value> {
     let embeddings = require_matrix(&args[0], "knn_graph")?;
     let k = if args.len() > 1 {
-        require_int(&args[1], "knn_graph")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "knn_graph")?
     } else {
         15
     };
@@ -7635,7 +7656,7 @@ fn builtin_knn_graph(args: Vec<Value>) -> Result<Value> {
 fn builtin_snn_graph(args: Vec<Value>) -> Result<Value> {
     let embeddings = require_matrix(&args[0], "snn_graph")?;
     let k = if args.len() > 1 {
-        require_int(&args[1], "snn_graph")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "snn_graph")?
     } else {
         15
     };
@@ -7688,7 +7709,9 @@ fn builtin_snn_graph(args: Vec<Value>) -> Result<Value> {
                 }
             }
         }
-        for (&j, &count) in shared.iter() {
+        let mut others: Vec<(usize, usize)> = shared.drain().collect();
+        others.sort_unstable();
+        for (j, count) in others {
             let union = neighbours[i].len() + neighbours[j].len() - count;
             if union == 0 {
                 continue;
@@ -7718,16 +7741,8 @@ fn builtin_snn_graph(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_leiden_cluster(args: Vec<Value>) -> Result<Value> {
     let embeddings = require_matrix(&args[0], "leiden_cluster")?;
-    let k = require_int(&args[1], "leiden_cluster")? as usize;
-    let resolution = if args.len() > 2 {
-        match &args[2] {
-            Value::Float(f) => *f,
-            Value::Int(n) => *n as f64,
-            _ => 1.0,
-        }
-    } else {
-        1.0
-    };
+    let k = bl_core::bio_rows::whole_number(&args[1], "leiden_cluster")?;
+    let resolution = crate::arguments::number_or(args.get(2), 1.0, "leiden_cluster", "resolution")?;
 
     let n = embeddings.len();
     if n == 0 {
@@ -7750,7 +7765,7 @@ fn builtin_leiden_cluster(args: Vec<Value>) -> Result<Value> {
 /// Leiden convention uses.
 fn builtin_louvain_cluster(args: Vec<Value>) -> Result<Value> {
     let embeddings = require_matrix(&args[0], "louvain_cluster")?;
-    let k = require_int(&args[1], "louvain_cluster")? as usize;
+    let k = bl_core::bio_rows::whole_number(&args[1], "louvain_cluster")?;
     let resolution = if args.len() > 2 {
         to_f64(&args[2]).unwrap_or(0.8)
     } else {
@@ -8022,7 +8037,7 @@ fn builtin_leiden_graph(args: Vec<Value>) -> Result<Value> {
 fn builtin_doublet_score(args: Vec<Value>) -> Result<Value> {
     let mat = require_matrix(&args[0], "doublet_score")?;
     let n_simulated = if args.len() > 1 {
-        require_int(&args[1], "doublet_score")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "doublet_score")?
     } else {
         500
     };
@@ -8168,7 +8183,7 @@ fn read_lines_from_path(path: &std::path::Path) -> Result<Vec<String>> {
 }
 
 /// Open a text file for reading, transparently decompressing `.gz`.
-fn open_text_reader(path: &std::path::Path) -> Result<Box<dyn BufRead>> {
+fn open_text_reader(path: &std::path::Path) -> Result<Box<dyn BufRead + Send>> {
     let file = std::fs::File::open(path).map_err(|e| {
         BioLangError::runtime(
             ErrorKind::IOError,
@@ -8212,77 +8227,92 @@ type MtxEntry = (u32, u32, f64);
 /// that is genuinely required can be sized exactly instead of doubled into
 /// place.
 fn parse_mtx_streaming(path: &std::path::Path) -> Result<(usize, usize, Vec<MtxEntry>)> {
-    let mut reader = open_text_reader(path)?;
-    let mut line = String::new();
-    let read = |reader: &mut Box<dyn BufRead>, line: &mut String| -> Result<usize> {
-        line.clear();
-        reader.read_line(line).map_err(|e| {
-            BioLangError::runtime(
-                ErrorKind::IOError,
-                format!("read_10x(): read error: {e}"),
-                None,
-            )
-        })
+    let name = path.display().to_string();
+    let bad = |why: String| {
+        BioLangError::runtime(
+            ErrorKind::IOError,
+            format!("read_10x(): '{name}' {why}"),
+            None,
+        )
     };
+    let mut lines = LineReader::new(open_text_reader(path)?, "read_10x", &name);
 
     // The banner and any comments come first; the first bare line is the size
     // line, `rows columns entries`.
-    let (n_rows, n_cols, declared) = loop {
-        if read(&mut reader, &mut line)? == 0 {
-            return Err(BioLangError::runtime(
-                ErrorKind::IOError,
-                "read_10x(): malformed matrix.mtx (no size line)",
-                None,
-            ));
+    let mut pattern = false;
+    let size = lines.next_record(|line| {
+        if let Some(banner) = line.strip_prefix("%%MatrixMarket") {
+            let banner = banner.to_ascii_lowercase();
+            // A pattern matrix names the entries that are not 0 and no more.
+            pattern = banner.contains("pattern");
+            for word in ["array", "symmetric", "hermitian", "complex"] {
+                if banner.contains(word) {
+                    return Err(format!(
+                        "the matrix is {word}, and a 10x matrix is \"coordinate\" and \"general\""
+                    ));
+                }
+            }
         }
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('%') {
-            continue;
+        if line.trim().is_empty() || line.starts_with('%') {
+            return Ok(Line::Skip);
         }
-        let mut parts = text.split_ascii_whitespace();
-        let rows = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let columns = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let declared = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        break (rows, columns, declared);
+        let [rows, columns, entries] = words(line, "rows, columns and entries")?;
+        Ok(Line::Record((
+            whole::<u32>(rows, "number of rows")?,
+            whole::<u32>(columns, "number of columns")?,
+            whole::<usize>(entries, "number of entries")?,
+        )))
+    })?;
+    let Some((n_rows, n_cols, declared)) = size else {
+        return Err(bad("has no size line".to_string()));
     };
-    if n_rows > u32::MAX as usize || n_cols > u32::MAX as usize {
-        return Err(BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("read_10x(): matrix is {n_rows} x {n_cols}, beyond this reader's range"),
-            None,
-        ));
-    }
 
+    bl_core::memory::ensure(
+        declared.saturating_mul(std::mem::size_of::<MtxEntry>()),
+        "the matrix",
+    )?;
     let mut entries: Vec<MtxEntry> = Vec::with_capacity(declared);
-    loop {
-        if read(&mut reader, &mut line)? == 0 {
-            break;
+    while let Some(entry) = lines.next_record(|line| {
+        if line.trim().is_empty() || line.starts_with('%') {
+            return Ok(Line::Skip);
         }
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('%') {
-            continue;
-        }
-        let mut parts = text.split_ascii_whitespace();
-        let (Some(row), Some(column), Some(value)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
+        let (row, column, value) = if pattern {
+            let [row, column] = words(line, "row and column")?;
+            (row, column, 1.0)
+        } else {
+            let [row, column, value] = words(line, "row, column and value")?;
+            (row, column, whole(value, "value")?)
         };
-        entries.push((
-            row.parse().unwrap_or(0),
-            column.parse().unwrap_or(0),
-            value.parse().unwrap_or(0.0),
-        ));
+        let within = |text: &str, name: &str, most: u32| match whole::<u32>(text, name)? {
+            n if (1..=most).contains(&n) => Ok(n),
+            n => Err(format!("the {name} is {n}, and the matrix has 1 to {most}")),
+        };
+        Ok(Line::Record((
+            within(row, "row", n_rows)?,
+            within(column, "column", n_cols)?,
+            value,
+        )))
+    })? {
+        entries.push(entry);
     }
-    Ok((n_rows, n_cols, entries))
+    if entries.len() != declared {
+        return Err(bad(format!(
+            "has {} entries, and says it has {declared}. The file may be cut short",
+            entries.len()
+        )));
+    }
+    Ok((n_rows as usize, n_cols as usize, entries))
+}
+
+/// The `N` words of a line.
+fn words<'a, const N: usize>(
+    line: &'a str,
+    what: &str,
+) -> std::result::Result<[&'a str; N], String> {
+    let words: Vec<&str> = line.split_ascii_whitespace().collect();
+    words
+        .try_into()
+        .map_err(|_| format!("'{line}' should hold {what}. The file may be cut short"))
 }
 
 /// Transpose gene-major Matrix Market entries into a cell-major CSR matrix.
@@ -8439,7 +8469,7 @@ fn read_10x_impl(args: Vec<Value>, sparse: bool) -> Result<Value> {
         )
     })?;
 
-    let mut barcodes: Vec<String> = read_lines_from_path(&barcodes_path)?
+    let barcodes: Vec<String> = read_lines_from_path(&barcodes_path)?
         .into_iter()
         .filter(|l| !l.is_empty())
         .collect();
@@ -8479,20 +8509,29 @@ fn read_10x_impl(args: Vec<Value>, sparse: bool) -> Result<Value> {
     };
 
     let feature_lines = read_lines_from_path(&features_path)?;
-    let peak_ranges: Option<Vec<(String, i64, i64)>> = is_peak_bed.then(|| {
+    type Ranges = Vec<(String, i64, i64)>;
+    let peak_ranges: Option<std::result::Result<Ranges, String>> = is_peak_bed.then(|| {
         feature_lines
             .iter()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .filter_map(|line| {
-                let mut columns = line.split('\t');
-                let chrom = columns.next()?.trim().to_string();
-                let start = columns.next()?.trim().parse::<i64>().ok()?;
-                let end = columns.next()?.trim().parse::<i64>().ok()?;
-                Some((chrom, start, end))
+            .map(|line| {
+                let [chrom, start, end] = columns_of(line, 3, "BED")?;
+                Ok((
+                    chrom.trim().to_string(),
+                    whole(start.trim(), "start")?,
+                    whole(end.trim(), "end")?,
+                ))
             })
-            .collect()
+            .collect::<std::result::Result<_, String>>()
     });
-    let mut genes: Vec<String> = if let Some(ranges) = &peak_ranges {
+    let peak_ranges = peak_ranges.transpose().map_err(|why| {
+        BioLangError::runtime(
+            ErrorKind::IOError,
+            format!("read_10x(): a line of '{}': {why}", features_path.display()),
+            None,
+        )
+    })?;
+    let genes: Vec<String> = if let Some(ranges) = &peak_ranges {
         ranges
             .iter()
             .map(|(chrom, start, end)| format!("{chrom}:{start}-{end}"))
@@ -8522,26 +8561,24 @@ fn read_10x_impl(args: Vec<Value>, sparse: bool) -> Result<Value> {
 
     let (n_genes_mtx, n_cells_mtx, entries) = parse_mtx_streaming(&matrix_path)?;
 
-    if is_peak_bed && genes.len() != n_genes_mtx {
-        return Err(BioLangError::runtime(
-            ErrorKind::IOError,
-            format!(
-                "read_10x(): peaks.bed has {} rows but matrix.mtx has {n_genes_mtx} features",
-                genes.len()
-            ),
-            None,
-        ));
+    // Names that do not match the matrix would put every count on another
+    // gene or cell.
+    for (path, names, count, what) in [
+        (&features_path, genes.len(), n_genes_mtx, "rows"),
+        (&barcodes_path, barcodes.len(), n_cells_mtx, "columns"),
+    ] {
+        if names != count {
+            return Err(BioLangError::runtime(
+                ErrorKind::IOError,
+                format!(
+                    "read_10x(): '{}' has {names} names, but the matrix has {count} {what}",
+                    path.display()
+                ),
+                None,
+            ));
+        }
     }
-
-    let n_g = genes.len().max(n_genes_mtx);
-    let n_c = barcodes.len().max(n_cells_mtx);
-
-    while genes.len() < n_g {
-        genes.push(format!("gene_{}", genes.len() + 1));
-    }
-    while barcodes.len() < n_c {
-        barcodes.push(format!("cell_{}", barcodes.len() + 1));
-    }
+    let (n_g, n_c) = (n_genes_mtx, n_cells_mtx);
 
     let matrix_value = if sparse {
         let mut matrix = csr_from_mtx_entries(&entries, n_c, n_g);
@@ -9172,7 +9209,7 @@ fn builtin_diffusion_pseudotime(args: Vec<Value>) -> Result<Value> {
         }
     };
 
-    let start_cell = require_int(&args[2], "diffusion_pseudotime")? as usize;
+    let start_cell = bl_core::bio_rows::whole_number(&args[2], "diffusion_pseudotime")?;
 
     if n_cells == 0 {
         return Ok(Value::List((vec![]).into()));
@@ -9374,7 +9411,7 @@ fn builtin_lr_score(args: Vec<Value>) -> Result<Value> {
         }
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| a.0.order_down(&b.0));
     let rows: Vec<Vec<Value>> = scored.into_iter().map(|(_, r)| r).collect();
     Ok(Value::Table(Table::new(columns, rows)))
 }
@@ -9454,7 +9491,8 @@ fn builtin_lr_aggregate(args: Vec<Value>) -> Result<Value> {
     }
 
     // Aggregate (sender, receiver, pathway) â†’ (total_score, n_pairs)
-    let mut agg: HashMap<(String, String, String), (f64, usize)> = HashMap::new();
+    let mut agg: std::collections::BTreeMap<(String, String, String), (f64, usize)> =
+        std::collections::BTreeMap::new();
     for row in score_rows.iter() {
         let sender = match row.get(s_col) {
             Some(Value::Str(s)) => s.clone(),
@@ -9504,7 +9542,7 @@ fn builtin_lr_aggregate(args: Vec<Value>) -> Result<Value> {
             )
         })
         .collect();
-    result.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    result.sort_by(|a, b| a.0.order_down(&b.0));
 
     let rows: Vec<Vec<Value>> = result.into_iter().map(|(_, r)| r).collect();
     Ok(Value::Table(Table::new(out_columns, rows)))
@@ -9542,7 +9580,7 @@ fn builtin_spatial_neighbors(args: Vec<Value>) -> Result<Value> {
     };
 
     let k = if args.len() > 1 {
-        require_int(&args[1], "spatial_neighbors")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "spatial_neighbors")?
     } else {
         6
     };
@@ -9568,7 +9606,7 @@ fn builtin_spatial_neighbors(args: Vec<Value>) -> Result<Value> {
                 (j, (dx * dx + dy * dy).sqrt())
             })
             .collect();
-        dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        dists.sort_by(|a, b| a.1.order(&b.1));
         for (j, d) in dists.into_iter().take(k_actual) {
             rows.push(vec![
                 Value::Int(i as i64),
@@ -9806,7 +9844,7 @@ fn builtin_reference_classify(args: Vec<Value>) -> Result<Value> {
                 (rc, sim)
             })
             .collect();
-        sims.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        sims.sort_by(|a, b| a.1.order_down(&b.1));
 
         let mut counts: HashMap<String, usize> = HashMap::new();
         for &(rc, _) in sims.iter().take(k) {
@@ -9956,7 +9994,7 @@ fn builtin_pseudobulk_aggregate(args: Vec<Value>) -> Result<Value> {
 fn builtin_wnn_graph(args: Vec<Value>) -> Result<Value> {
     let mat_a = require_matrix(&args[0], "wnn_graph")?; // mat[cell][dim]
     let mat_b = require_matrix(&args[1], "wnn_graph")?;
-    let k = require_int(&args[2], "wnn_graph")? as usize;
+    let k = bl_core::bio_rows::whole_number(&args[2], "wnn_graph")?;
 
     let n_a = mat_a.len();
     let n_b = mat_b.len();
@@ -9994,7 +10032,7 @@ fn builtin_wnn_graph(args: Vec<Value>) -> Result<Value> {
                     .filter(|&j| j != i)
                     .map(|j| (j, euclid(&mat[i], &mat[j])))
                     .collect();
-                dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                dists.sort_by(|a, b| a.1.order(&b.1));
                 dists.into_iter().take(k_actual).collect()
             })
             .collect()
@@ -10039,7 +10077,9 @@ fn builtin_wnn_graph(args: Vec<Value>) -> Result<Value> {
             edges.entry(j).or_insert(1.0 - ai);
         }
         let mut sorted: Vec<(usize, f64)> = edges.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Equal weights in the order of the cells, so that the same data
+        // always keeps the same neighbours.
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         for (j, w) in sorted.into_iter().take(k_actual) {
             rows.push(vec![
                 Value::Int(i as i64),
@@ -10124,7 +10164,7 @@ fn builtin_cnv_segment(args: Vec<Value>) -> Result<Value> {
         }
     };
     let min_segment = if args.len() > 1 {
-        require_int(&args[1], "cnv_segment")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "cnv_segment")?
     } else {
         5
     };
@@ -10291,7 +10331,7 @@ fn builtin_loh_detect(args: Vec<Value>) -> Result<Value> {
     let mean_vaf = vafs.iter().sum::<f64>() / n_snps as f64;
 
     let mut deviations: Vec<f64> = vafs.iter().map(|&v| (v - 0.5).abs()).collect();
-    deviations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    deviations.sort_by(|a, b| a.order(b));
     let median_deviation = if n_snps.is_multiple_of(2) {
         (deviations[n_snps / 2 - 1] + deviations[n_snps / 2]) / 2.0
     } else {

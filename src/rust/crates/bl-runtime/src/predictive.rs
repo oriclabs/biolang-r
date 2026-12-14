@@ -14,7 +14,6 @@ use smartcore::ensemble::random_forest_classifier::{
 };
 use smartcore::linalg::basic::matrix::DenseMatrix;
 use smartcore::xgboost::{XGRegressor, XGRegressorParameters};
-use std::collections::HashMap;
 
 use crate::plot::{Scale, SvgCanvas};
 
@@ -1270,7 +1269,7 @@ fn resample_plot(args: Vec<Value>) -> Result<Value> {
     let kappa_index = table
         .col_index("kappa")
         .ok_or_else(|| type_error("resamples table needs 'kappa'"))?;
-    let mut groups = HashMap::<String, (Vec<f64>, Vec<f64>)>::new();
+    let mut groups = std::collections::BTreeMap::<String, (Vec<f64>, Vec<f64>)>::new();
     for row in table.rows.iter() {
         let Some(name) = row.get(model_index).and_then(Value::as_str) else {
             continue;
@@ -2613,6 +2612,9 @@ fn grouped_bar_plot(args: Vec<Value>) -> Result<Value> {
             "grouped_bar_plot() categories and groups must have equal length",
         ));
     }
+    if categories.is_empty() {
+        return Err(type_error("grouped_bar_plot() needs at least one value"));
+    }
     let opts = options(&args, 2, "grouped_bar_plot")?;
     let missing = option_str(&opts, "missing_label", "NA");
     let facets = match opts.get("facets") {
@@ -3098,7 +3100,7 @@ fn event_timeline_plot(args: Vec<Value>) -> Result<Value> {
                 );
             }
         }
-        let mut by_id = HashMap::<String, Vec<&Event>>::new();
+        let mut by_id = std::collections::BTreeMap::<String, Vec<&Event>>::new();
         for event in events.iter().filter(|event| &event.facet == facet) {
             by_id.entry(event.id.clone()).or_default().push(event);
         }

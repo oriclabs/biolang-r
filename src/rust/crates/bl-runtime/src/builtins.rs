@@ -1,4 +1,7 @@
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
+#[cfg(feature = "native")]
+use bl_core::new_file::NewFile;
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, GenomicInterval, Strand, StreamValue, Table, Value};
 
@@ -638,7 +641,8 @@ fn format_for_print(val: &Value) -> String {
 /// as its first argument used to see an empty stream, so `count()` said 0 the
 /// second time while `collect()` raised; every consumer now raises the same
 /// error. `next()` keeps answering nil at the end, which is how a loop over a
-/// stream stops, and the builtins that only describe a value still work.
+/// stream stops, and `stream_take()` gives an empty list for the same reason.
+/// The builtins that only describe a value still work.
 fn refuse_consumed_stream(name: &str, args: &[Value]) -> Result<()> {
     let Some(Value::Stream(stream)) = args.first() else {
         return Ok(());
@@ -647,6 +651,7 @@ fn refuse_consumed_stream(name: &str, args: &[Value]) -> Result<()> {
         || matches!(
             name,
             "next"
+                | "stream_take"
                 | "print"
                 | "println"
                 | "type"
@@ -777,17 +782,12 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             } else {
                 ((start - end).max(0) as u64).div_ceil((-step) as u64)
             };
-            if count > 10_000_000 {
-                return Err(BioLangError::runtime(
-                    ErrorKind::TypeError,
-                    format!(
-                        "range() would produce {count} elements (limit: 10,000,000). \
-                         Use a smaller range or process data with streams."
-                    ),
-                    None,
-                ));
-            }
-            let mut result = Vec::with_capacity(count as usize);
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            bl_core::memory::ensure(
+                count.saturating_mul(std::mem::size_of::<Value>()),
+                &format!("range() of {count} numbers"),
+            )?;
+            let mut result = Vec::with_capacity(count);
             let mut i = start;
             if step > 0 {
                 while i < end {
@@ -886,15 +886,13 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             let ord = match (&args[0], &args[1]) {
                 (Value::Int(a), Value::Int(b)) => a.cmp(b),
                 (Value::Float(a), Value::Float(b)) => {
-                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                    a.order(b)
                 }
                 (Value::Str(a), Value::Str(b)) => a.cmp(b),
                 (Value::Int(a), Value::Float(b)) => (*a as f64)
-                    .partial_cmp(b)
-                    .unwrap_or(std::cmp::Ordering::Equal),
+                    .order(b),
                 (Value::Float(a), Value::Int(b)) => a
-                    .partial_cmp(&(*b as f64))
-                    .unwrap_or(std::cmp::Ordering::Equal),
+                    .order(&(*b as f64)),
                 _ => {
                     return Err(BioLangError::type_error(
                         format!(
@@ -983,6 +981,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                         let mut result = Vec::new();
                         for item in items.iter() {
                             if !result.contains(item) {
+                                bl_core::memory::room(&mut result, "the result")?;
                                 result.push(item.clone());
                             }
                         }
@@ -1266,11 +1265,11 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         "substr" => match &args[0] {
             Value::Str(s) => {
-                let start = require_int(&args[1], "substr")? as usize;
+                let start = bl_core::bio_rows::whole_number(&args[1], "substr")?;
                 let chars: Vec<char> = s.chars().collect();
                 let end = if args.len() > 2 {
                     start
-                        .saturating_add(require_int(&args[2], "substr")? as usize)
+                        .saturating_add(bl_core::bio_rows::whole_number(&args[2], "substr")?)
                         .min(chars.len())
                 } else {
                     chars.len()
@@ -1317,7 +1316,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         },
         "head" => {
             let n = if args.len() > 1 {
-                require_int(&args[1], "head")? as usize
+                bl_core::bio_rows::whole_number(&args[1], "head")?
             } else {
                 5
             };
@@ -1330,10 +1329,13 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                     Ok(Value::Table(Table::new(t.columns.clone(), rows)))
                 }
                 Value::Stream(s) => {
-                    let mut items = Vec::with_capacity(n);
+                    let mut items = Vec::new();
                     for _ in 0..n {
                         match s.next_checked()? {
-                            Some(v) => items.push(v),
+                            Some(v) => {
+                                bl_core::memory::room(&mut items, "the result")?;
+                                items.push(v);
+                            }
                             None => break,
                         }
                     }
@@ -1350,7 +1352,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         "tail" => {
             let n = if args.len() > 1 {
-                require_int(&args[1], "tail")? as usize
+                bl_core::bio_rows::whole_number(&args[1], "tail")?
             } else {
                 5
             };
@@ -1457,13 +1459,16 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             )),
         },
         "take" => {
-            let n = require_int(&args[1], "take")? as usize;
+            let n = bl_core::bio_rows::whole_number(&args[1], "take")?;
             match args.into_iter().next().unwrap() {
                 Value::Stream(s) => {
-                    let mut items = Vec::with_capacity(n);
+                    let mut items = Vec::new();
                     for _ in 0..n {
                         match s.next_checked()? {
-                            Some(v) => items.push(v),
+                            Some(v) => {
+                                bl_core::memory::room(&mut items, "the result")?;
+                                items.push(v);
+                            }
                             None => break,
                         }
                     }
@@ -1595,14 +1600,11 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             }
         }
         "interval" => {
-            let chrom = match &args[0] {
-                Value::Str(s) => s.clone(),
-                other => {
-                    return Err(BioLangError::type_error(
-                        format!("interval() chrom must be Str, got {}", other.type_of()),
-                        None,
-                    ))
-                }
+            let Some(chrom) = args[0].as_name().map(|name| name.into_owned()) else {
+                return Err(BioLangError::type_error(
+                    format!("interval() chrom must be Str, got {}", args[0].type_of()),
+                    None,
+                ));
             };
             if chrom.is_empty() {
                 return Err(BioLangError::runtime(
@@ -1737,14 +1739,14 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                 bl_bio::region::bgzip_file(input, output)?;
                 return Ok(Value::Str(output.to_string()));
             }
-            let data = std::fs::read(input).map_err(|e| {
+            let mut data = std::fs::File::open(input).map_err(|e| {
                 BioLangError::runtime(
                     ErrorKind::IOError,
                     format!("{name}() read failed: {e}"),
                     None,
                 )
             })?;
-            let file = std::fs::File::create(output).map_err(|e| {
+            let file = NewFile::create(output).map_err(|e| {
                 BioLangError::runtime(
                     ErrorKind::IOError,
                     format!("{name}() create failed: {e}"),
@@ -1752,14 +1754,14 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                 )
             })?;
             let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            encoder.write_all(&data).map_err(|e| {
+            std::io::copy(&mut data, &mut encoder).map_err(|e| {
                 BioLangError::runtime(
                     ErrorKind::IOError,
                     format!("{name}() compress failed: {e}"),
                     None,
                 )
             })?;
-            encoder.finish().map_err(|e| {
+            encoder.finish().and_then(NewFile::finish).map_err(|e| {
                 BioLangError::runtime(
                     ErrorKind::IOError,
                     format!("{name}() finish failed: {e}"),
@@ -1795,33 +1797,24 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                     None,
                 )
             })?;
-            let decoder = flate2::read::MultiGzDecoder::new(file);
-            // Cap decompressed size at 2 GB to prevent decompression bombs
-            const MAX_DECOMPRESS: u64 = 2_000_000_000;
-            let mut limited = std::io::Read::take(decoder, MAX_DECOMPRESS + 1);
-            let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut limited, &mut data).map_err(|e| {
+            let mut decoder = flate2::read::MultiGzDecoder::new(file);
+            let mut out = NewFile::create(output).map_err(|e| {
                 BioLangError::runtime(
                     ErrorKind::IOError,
-                    format!("gunzip() decompress failed: {e}"),
+                    format!("gunzip() create failed: {e}"),
                     None,
                 )
             })?;
-            if data.len() as u64 > MAX_DECOMPRESS {
-                return Err(BioLangError::runtime(
-                    ErrorKind::IOError,
-                    "gunzip() decompressed data exceeds 2 GB limit — possible decompression bomb"
-                        .to_string(),
-                    None,
-                ));
-            }
-            std::fs::write(output, &data).map_err(|e| {
-                BioLangError::runtime(
-                    ErrorKind::IOError,
-                    format!("gunzip() write failed: {e}"),
-                    None,
-                )
-            })?;
+            // A piece at a time, so a file of any size can be unpacked.
+            std::io::copy(&mut decoder, &mut out)
+                .and_then(|_| out.finish())
+                .map_err(|e| {
+                    BioLangError::runtime(
+                        ErrorKind::IOError,
+                        format!("gunzip() decompress failed: {e}"),
+                        None,
+                    )
+                })?;
             Ok(Value::Str(output.to_string()))
         }
         #[cfg(feature = "native")]
@@ -1963,7 +1956,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                     ))
                 }
             };
-            let size = require_int(&args[1], "chunk")? as usize;
+            let size = bl_core::bio_rows::whole_number(&args[1], "chunk")?;
             if size == 0 {
                 return Err(BioLangError::runtime(
                     ErrorKind::TypeError,
@@ -2021,7 +2014,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         },
         "drop" => {
             let n = if args.len() > 1 {
-                require_int(&args[1], "drop")? as usize
+                bl_core::bio_rows::whole_number(&args[1], "drop")?
             } else {
                 1
             };
@@ -2044,7 +2037,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         "window" => {
             // Handle bio sequences: convert to list of single-char sequences
             if let Value::DNA(seq) | Value::RNA(seq) | Value::Protein(seq) = &args[0] {
-                let size = require_int(&args[1], "window")? as usize;
+                let size = bl_core::bio_rows::whole_number(&args[1], "window")?;
                 if size == 0 || size > seq.data.len() {
                     return Ok(Value::List((vec![]).into()));
                 }
@@ -2080,7 +2073,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                     ))
                 }
             };
-            let size = require_int(&args[1], "window")? as usize;
+            let size = bl_core::bio_rows::whole_number(&args[1], "window")?;
             if size == 0 {
                 return Err(BioLangError::runtime(
                     ErrorKind::TypeError,
@@ -2139,27 +2132,18 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         "repeat" => match (&args[0], &args[1]) {
             (Value::Str(s), Value::Int(n)) => {
-                let n = (*n).max(0) as usize;
+                let n = usize::try_from((*n).max(0)).unwrap_or(usize::MAX);
                 let total = s.len().saturating_mul(n);
-                if total > 100_000_000 {
-                    return Err(BioLangError::runtime(
-                        ErrorKind::TypeError,
-                        format!("repeat() would produce {total} bytes (limit: 100 MB)"),
-                        None,
-                    ));
-                }
+                bl_core::memory::ensure(total, "repeat()")?;
                 Ok(Value::Str(s.repeat(n)))
             }
             (Value::List(l), Value::Int(n)) => {
-                let n = (*n).max(0) as usize;
+                let n = usize::try_from((*n).max(0)).unwrap_or(usize::MAX);
                 let total = l.len().saturating_mul(n);
-                if total > 10_000_000 {
-                    return Err(BioLangError::runtime(
-                        ErrorKind::TypeError,
-                        format!("repeat() would produce {total} elements (limit: 10,000,000)"),
-                        None,
-                    ));
-                }
+                bl_core::memory::ensure(
+                    total.saturating_mul(std::mem::size_of::<Value>()),
+                    &format!("repeat() to {total} items"),
+                )?;
                 let mut result = Vec::with_capacity(total);
                 for _ in 0..n {
                     result.extend(l.iter().cloned());
@@ -2238,9 +2222,9 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             let items = match &args[0] {
                 Value::List(l) => l,
                 Value::Str(s) => {
-                    let start = require_int(&args[1], "slice")? as usize;
+                    let start = bl_core::bio_rows::whole_number(&args[1], "slice")?;
                     let end = if args.len() > 2 {
-                        require_int(&args[2], "slice")? as usize
+                        bl_core::bio_rows::whole_number(&args[2], "slice")?
                     } else {
                         s.len()
                     };
@@ -2249,9 +2233,9 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                     return Ok(Value::Str(s[start..end].to_string()));
                 }
                 Value::DNA(seq) | Value::RNA(seq) | Value::Protein(seq) => {
-                    let start = require_int(&args[1], "slice")? as usize;
+                    let start = bl_core::bio_rows::whole_number(&args[1], "slice")?;
                     let end = if args.len() > 2 {
-                        require_int(&args[2], "slice")? as usize
+                        bl_core::bio_rows::whole_number(&args[2], "slice")?
                     } else {
                         seq.data.len()
                     };
@@ -2280,9 +2264,9 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                     ))
                 }
             };
-            let start = require_int(&args[1], "slice")? as usize;
+            let start = bl_core::bio_rows::whole_number(&args[1], "slice")?;
             let end = if args.len() > 2 {
-                require_int(&args[2], "slice")? as usize
+                bl_core::bio_rows::whole_number(&args[2], "slice")?
             } else {
                 items.len()
             };
@@ -2437,6 +2421,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                 let mut result = Vec::new();
                 for item in items.iter() {
                     if !result.contains(item) {
+                        bl_core::memory::room(&mut result, "the result")?;
                         result.push(item.clone());
                     }
                 }
@@ -2453,6 +2438,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             let mut result = a;
             for item in b {
                 if !result.contains(&item) {
+                    bl_core::memory::room(&mut result, "the result")?;
                     result.push(item);
                 }
             }
@@ -2474,6 +2460,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
                 a.iter().filter(|item| !b.contains(item)).cloned().collect();
             for item in &b {
                 if !a.contains(item) {
+                    bl_core::memory::room(&mut result, "the result")?;
                     result.push(item.clone());
                 }
             }
@@ -2658,7 +2645,7 @@ pub fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
             let len = if args.is_empty() {
                 10
             } else {
-                require_int(&args[0], "gen_str")? as usize
+                crate::arguments::draws(&args[0], "gen_str")?
             };
             let chars = "abcdefghijklmnopqrstuvwxyz";
             // A draw for every letter: one draw stepped by a constant made
@@ -3554,17 +3541,20 @@ fn builtin_interval_tree(args: &[Value]) -> Result<Value> {
     // Group intervals by chromosome and sort by start
     let mut chroms: HashMap<String, Vec<(i64, i64, usize)>> = HashMap::new();
     for (row_idx, row) in table.rows.iter().enumerate() {
-        let chrom = match &row[chrom_idx] {
-            Value::Str(s) => s.clone(),
-            other => format!("{other}"),
+        let chrom = match row[chrom_idx].as_name() {
+            Some(name) => name.into_owned(),
+            None => format!("{}", row[chrom_idx]),
         };
-        let start = match &row[start_idx] {
-            Value::Int(n) => *n,
-            _ => continue,
-        };
-        let end = match &row[end_idx] {
-            Value::Int(n) => *n,
-            _ => continue,
+        let (Some(start), Some(end)) = (row[start_idx].as_whole(), row[end_idx].as_whole()) else {
+            return Err(BioLangError::type_error(
+                format!(
+                    "interval_tree(): row {} is not an interval: start is {} and end is {}",
+                    row_idx + 1,
+                    row[start_idx],
+                    row[end_idx]
+                ),
+                None,
+            ));
         };
         chroms.entry(chrom).or_default().push((start, end, row_idx));
     }
@@ -3941,7 +3931,7 @@ fn builtin_query_nearest(args: &[Value]) -> Result<Value> {
     };
     let pos = require_int(&args[2], "query_nearest")?;
     let k = if args.len() > 3 {
-        require_int(&args[3], "query_nearest")? as usize
+        bl_core::bio_rows::whole_number(&args[3], "query_nearest")?
     } else {
         1
     };
@@ -4405,36 +4395,43 @@ fn builtin_variant_type(args: &[Value]) -> Result<Value> {
 }
 
 fn builtin_tstv_ratio(args: &[Value]) -> Result<Value> {
-    let items = match &args[0] {
-        Value::List(items) => items,
-        other => {
-            return Err(BioLangError::type_error(
-                format!(
-                    "tstv_ratio() requires List of Variants, got {}",
-                    other.type_of()
-                ),
-                None,
-            ))
+    let refuse = |got: String| {
+        BioLangError::type_error(
+            format!("tstv_ratio() requires a List of Variants or a VCF Table, got {got}"),
+            None,
+        )
+    };
+    let alleles: Vec<(&str, &str)> = match &args[0] {
+        Value::List(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Variant(v) => Some((v.ref_allele.as_str(), v.alt_allele.as_str())),
+                _ => None,
+            })
+            .collect(),
+        Value::Table(table) => {
+            let (Some(reference), Some(alt)) = (table.vcf_col("ref"), table.vcf_col("alt")) else {
+                return Err(refuse("a Table without ref and alt columns".to_string()));
+            };
+            table
+                .rows
+                .iter()
+                .filter_map(|row| Some((row[reference].as_str()?, row[alt].as_str()?)))
+                .collect()
         }
+        other => return Err(refuse(other.type_of().to_string())),
     };
     let mut transitions = 0u64;
     let mut transversions = 0u64;
-    for item in items.iter() {
-        if let Value::Variant(variant_) = item {
-            let bl_core::value::VariantValue {
-                ref_allele,
-                alt_allele,
-                ..
-            } = &**variant_;
-            for alt in alt_allele.split(',') {
-                if bl_core::bio_core::vcf_ops::classify_variant(ref_allele, alt)
-                    == bl_core::bio_core::VariantType::Snp
-                {
-                    if bl_core::bio_core::vcf_ops::is_transition(ref_allele, alt) {
-                        transitions += 1;
-                    } else {
-                        transversions += 1;
-                    }
+    for (ref_allele, alt_allele) in alleles {
+        for alt in alt_allele.split(',') {
+            if bl_core::bio_core::vcf_ops::classify_variant(ref_allele, alt)
+                == bl_core::bio_core::VariantType::Snp
+            {
+                if bl_core::bio_core::vcf_ops::is_transition(ref_allele, alt) {
+                    transitions += 1;
+                } else {
+                    transversions += 1;
                 }
             }
         }
@@ -4825,15 +4822,7 @@ fn builtin_pwm_scan(args: &[Value]) -> Result<Value> {
             ))
         }
     };
-    let threshold = if args.len() > 2 {
-        match &args[2] {
-            Value::Float(f) => *f,
-            Value::Int(n) => *n as f64,
-            _ => 0.0,
-        }
-    } else {
-        0.0
-    };
+    let threshold = crate::arguments::number_or(args.get(2), 0.0, "pwm_scan", "threshold")?;
 
     let pwm_len = pwm.len();
     if pwm_len == 0 || seq.len() < pwm_len {
@@ -5064,7 +5053,9 @@ fn builtin_coord_check(args: Vec<Value>) -> Result<Value> {
 
 /// strip_chr("chr1") → "1", strip_chr("chrX") → "X", strip_chr("1") → "1"
 fn builtin_strip_chr(args: Vec<Value>) -> Result<Value> {
-    let name = match &args[0] {
+    // A chromosome read from a file as the number 7.
+    let name = args[0].as_name().map(|name| Value::Str(name.into_owned()));
+    let name = match name.as_ref().unwrap_or(&args[0]) {
         Value::Str(s) => s.as_str(),
         Value::Interval(iv) => {
             let mut iv = iv.clone();
@@ -5112,8 +5103,8 @@ fn rename_chromosomes(
     };
     let mut renamed = table.clone();
     for row in renamed.rows_mut().iter_mut() {
-        if matches!(row[column], Value::Str(_)) {
-            row[column] = rename(vec![row[column].clone()])?;
+        if let Some(name) = row[column].as_name() {
+            row[column] = rename(vec![Value::Str(name.into_owned())])?;
         }
     }
     Ok(Value::Table(renamed))
@@ -5121,7 +5112,9 @@ fn rename_chromosomes(
 
 /// add_chr("1") → "chr1", add_chr("X") → "chrX", add_chr("chr1") → "chr1" (idempotent)
 fn builtin_add_chr(args: Vec<Value>) -> Result<Value> {
-    let name = match &args[0] {
+    // A chromosome read from a file as the number 7.
+    let name = args[0].as_name().map(|name| Value::Str(name.into_owned()));
+    let name = match name.as_ref().unwrap_or(&args[0]) {
         Value::Str(s) => s.as_str(),
         Value::Interval(iv) => {
             let mut iv = iv.clone();
@@ -5152,7 +5145,9 @@ fn builtin_add_chr(args: Vec<Value>) -> Result<Value> {
 /// normalize_chrom("CHR1") → "chr1", normalize_chrom("MT") → "chrM",
 /// normalize_chrom("chrMT") → "chrM"
 fn builtin_normalize_chrom(args: Vec<Value>) -> Result<Value> {
-    let name = match &args[0] {
+    // A chromosome read from a file as the number 7.
+    let name = args[0].as_name().map(|name| Value::Str(name.into_owned()));
+    let name = match name.as_ref().unwrap_or(&args[0]) {
         Value::Str(s) => s.clone(),
         Value::Interval(iv) => {
             let mut iv = iv.clone();
@@ -5174,10 +5169,9 @@ fn builtin_normalize_chrom(args: Vec<Value>) -> Result<Value> {
 
 fn normalize_chrom_str(name: &str) -> String {
     // Strip any "chr"/"Chr"/"CHR" prefix, then re-add lowercase "chr"
-    let bare = if name.len() > 3 && name[..3].eq_ignore_ascii_case("chr") {
-        &name[3..]
-    } else {
-        name
+    let bare = match name.split_at_checked(3) {
+        Some((prefix, rest)) if !rest.is_empty() && prefix.eq_ignore_ascii_case("chr") => rest,
+        _ => name,
     };
     // Normalize common aliases
     let canonical = match bare {
@@ -5188,6 +5182,22 @@ fn normalize_chrom_str(name: &str) -> String {
 }
 
 // ── GAP 2: K-mer builtins ───────────────────────────────────────
+
+/// k-mers are packed two bits a base into a u64, so 32 bases is the most.
+fn packed_kmer_size(value: &Value, func: &str) -> Result<u8> {
+    match value.as_whole() {
+        Some(k @ 1..=32) => Ok(k as u8),
+        Some(k) => Err(BioLangError::runtime(
+            ErrorKind::TypeError,
+            format!("{func}() k must be between 1 and 32, got {k}"),
+            None,
+        )),
+        None => Err(BioLangError::type_error(
+            format!("{func}() k must be Int, got {}", value.type_of()),
+            None,
+        )),
+    }
+}
 
 fn builtin_kmer_encode(args: Vec<Value>) -> Result<Value> {
     use bl_core::bio_core::Kmer;
@@ -5204,15 +5214,7 @@ fn builtin_kmer_encode(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let k = match &args[1] {
-        Value::Int(n) => *n as u8,
-        other => {
-            return Err(BioLangError::type_error(
-                format!("kmer_encode() k must be Int, got {}", other.type_of()),
-                None,
-            ))
-        }
-    };
+    let k = packed_kmer_size(&args[1], "kmer_encode")?;
     if seq.len() == k as usize {
         // Single k-mer
         match Kmer::from_str(&seq, k) {
@@ -5298,33 +5300,16 @@ fn check_nucleotide_text(seq: &str) -> Result<()> {
 
 fn builtin_kmer_count(args: Vec<Value>) -> Result<Value> {
     use bl_core::bio_core::Kmer;
-    let k = match &args[1] {
-        // k-mers are packed two bits a base into a u64, so 32 is the most.
-        Value::Int(n) if (1..=32).contains(n) => *n as u8,
-        Value::Int(n) => {
-            return Err(BioLangError::runtime(
-                ErrorKind::TypeError,
-                format!("kmer_count() k must be between 1 and 32, got {n}"),
-                None,
-            ))
-        }
-        other => {
-            return Err(BioLangError::type_error(
-                format!("kmer_count() k must be Int, got {}", other.type_of()),
-                None,
-            ))
-        }
-    };
+    let k = packed_kmer_size(&args[1], "kmer_count")?;
 
     // Optional 3rd arg: top N (bounded memory mode)
-    let top_n: Option<usize> = if args.len() >= 3 {
-        match &args[2] {
-            Value::Int(n) if *n > 0 => Some(*n as usize),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let top_n = Some(crate::arguments::whole_or(
+        args.get(2),
+        0,
+        "kmer_count",
+        "top_n",
+    )?)
+    .filter(|n| *n > 0);
 
     // Stream mode: iterate without collecting into memory — fast u64 path
     if let Value::Stream(stream) = &args[0] {
@@ -5456,15 +5441,7 @@ fn builtin_kmer_count(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_kmer_distinct(args: Vec<Value>) -> Result<Value> {
     use bl_core::bio_core::Kmer;
-    let k = match &args[1] {
-        Value::Int(n) => *n as u8,
-        other => {
-            return Err(BioLangError::type_error(
-                format!("kmer_distinct() k must be Int, got {}", other.type_of()),
-                None,
-            ))
-        }
-    };
+    let k = packed_kmer_size(&args[1], "kmer_distinct")?;
 
     // Stream mode
     if let Value::Stream(stream) = &args[0] {
@@ -5691,8 +5668,8 @@ fn builtin_kmer_spectrum(args: Vec<Value>) -> Result<Value> {
     let count_idx = if counts_table.columns.len() > 1 { 1 } else { 0 };
     let mut freq_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     for row in counts_table.rows.iter() {
-        if let Some(Value::Int(cnt)) = row.get(count_idx) {
-            *freq_map.entry(*cnt).or_insert(0) += 1;
+        if let Some(cnt) = row.get(count_idx).and_then(Value::as_whole) {
+            *freq_map.entry(cnt).or_insert(0) += 1;
         }
     }
     let mut rows: Vec<Vec<Value>> = freq_map
@@ -5718,17 +5695,16 @@ fn builtin_minimizers(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let k = match &args[1] {
-        Value::Int(n) => *n as u8,
-        other => {
-            return Err(BioLangError::type_error(
-                format!("minimizers() k must be Int, got {}", other.type_of()),
+    let k = packed_kmer_size(&args[1], "minimizers")?;
+    let w = match &args[2] {
+        Value::Int(n) if *n > 0 => *n as usize,
+        Value::Int(n) => {
+            return Err(BioLangError::runtime(
+                ErrorKind::TypeError,
+                format!("minimizers() w must be at least 1, got {n}"),
                 None,
             ))
         }
-    };
-    let w = match &args[2] {
-        Value::Int(n) => *n as usize,
         other => {
             return Err(BioLangError::type_error(
                 format!("minimizers() w must be Int, got {}", other.type_of()),
@@ -5766,7 +5742,7 @@ fn builtin_stream_chunks(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let n = require_int(&args[1], "stream_chunks")? as usize;
+    let n = bl_core::bio_rows::whole_number(&args[1], "stream_chunks")?;
     if n == 0 {
         return Err(BioLangError::runtime(
             ErrorKind::TypeError,
@@ -5779,7 +5755,7 @@ fn builtin_stream_chunks(args: Vec<Value>) -> Result<Value> {
     let inner = Arc::new(Mutex::new(stream));
     let chunk_iter = std::iter::from_fn(move || {
         let s = inner.lock().unwrap();
-        let mut chunk = Vec::with_capacity(n);
+        let mut chunk = Vec::new();
         for _ in 0..n {
             match s.next() {
                 Some(v) => chunk.push(v),
@@ -5810,11 +5786,14 @@ fn builtin_stream_take(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let n = require_int(&args[1], "stream_take")? as usize;
-    let mut result = Vec::with_capacity(n);
+    let n = bl_core::bio_rows::whole_number(&args[1], "stream_take")?;
+    let mut result = Vec::new();
     for _ in 0..n {
         match stream.next_checked()? {
-            Some(v) => result.push(v),
+            Some(v) => {
+                bl_core::memory::room(&mut result, "the result")?;
+                result.push(v);
+            }
             None => break,
         }
     }
@@ -5835,7 +5814,7 @@ fn builtin_stream_skip(args: Vec<Value>) -> Result<Value> {
             ))
         }
     };
-    let n = require_int(&args[1], "stream_skip")? as usize;
+    let n = bl_core::bio_rows::whole_number(&args[1], "stream_skip")?;
     // Skip n items
     for _ in 0..n {
         if stream.next_checked()?.is_none() {

@@ -1,6 +1,7 @@
 use bl_core::error::{BioLangError, ErrorKind, Result};
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, BioSequence, GenomicInterval, Strand, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Register all bio-related builtin functions.
@@ -178,11 +179,11 @@ pub fn call_bio_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         "subseq" => {
             let seq_val = &args[0];
-            let start = require_int(&args[1], "subseq")? as usize;
+            let start = bl_core::bio_rows::whole_number(&args[1], "subseq")?;
             let data = get_seq_data(seq_val, "subseq")?;
 
             let end = if args.len() > 2 {
-                require_int(&args[2], "subseq")? as usize
+                bl_core::bio_rows::whole_number(&args[2], "subseq")?
             } else {
                 data.len()
             };
@@ -226,20 +227,30 @@ pub fn call_bio_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         "kmers" => {
             let seq = get_seq_data(&args[0], "kmers")?;
-            let k = require_int(&args[1], "kmers")? as usize;
+            let k = require_int(&args[1], "kmers")?;
+            if k < 1 {
+                return Err(BioLangError::runtime(
+                    ErrorKind::TypeError,
+                    format!("kmers() k must be at least 1, got {k}"),
+                    None,
+                ));
+            }
+            let k = k as usize;
+            let count = (seq.len() + 1).saturating_sub(k);
+            bl_core::memory::ensure(
+                count.saturating_mul(std::mem::size_of::<&str>()),
+                &format!("kmers(): a list of {count} k-mers"),
+            )?;
             let result = bio_core::seq_ops::kmers(&seq, k);
+            let kmers = result.into_iter().map(|s| Value::Str(s.to_string()));
             Ok(Value::List(
-                result
-                    .into_iter()
-                    .map(|s| Value::Str(s.to_string()))
-                    .collect::<Vec<_>>()
-                    .into(),
+                bl_core::memory::collect(kmers, "the list of k-mers")?.into(),
             ))
         }
         "find_orfs" => {
             let seq = get_seq_data(&args[0], "find_orfs")?;
             let min_length = if args.len() > 1 {
-                require_int(&args[1], "find_orfs")? as usize
+                bl_core::bio_rows::whole_number(&args[1], "find_orfs")?
             } else {
                 100 // default minimum ORF length in bases
             };
@@ -693,25 +704,16 @@ fn open_fastq_reader(path: &str) -> Result<Box<dyn std::io::BufRead>> {
     }
 }
 
-/// Create a FASTQ writer to a file.
-fn create_fastq_writer(
-    path: &str,
-) -> Result<noodles_fastq::io::Writer<std::io::BufWriter<std::fs::File>>> {
-    let file = std::fs::File::create(path).map_err(|e| {
-        BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("cannot create '{path}': {e}"),
-            None,
-        )
-    })?;
-    Ok(noodles_fastq::io::Writer::new(std::io::BufWriter::new(
-        file,
-    )))
+type FastqWriter = noodles_fastq::io::Writer<crate::io::OutputFile>;
+
+/// Create a FASTQ writer to a file, compressed when its name ends in `.gz`.
+fn create_fastq_writer(path: &str) -> Result<FastqWriter> {
+    crate::io::OutputFile::create(path).map(noodles_fastq::io::Writer::new)
 }
 
 /// Write a trimmed FASTQ record given name, sequence slice, and quality slice.
 fn write_trimmed_record(
-    writer: &mut noodles_fastq::io::Writer<std::io::BufWriter<std::fs::File>>,
+    writer: &mut FastqWriter,
     name: &[u8],
     seq: &[u8],
     qual: &[u8],
@@ -880,6 +882,7 @@ fn builtin_trim_reads(path: &str, output: &str, opts: &RecordMap) -> Result<Valu
 
         write_trimmed_record(&mut writer, record.name(), trimmed_seq, trimmed_qual)?;
     }
+    writer.into_inner().finish()?;
 
     let mean_before = if total_reads > 0 {
         total_len_before as f64 / total_reads as f64
@@ -1021,6 +1024,7 @@ fn builtin_trim_adapters(path: &str, output: &str, adapters: &[String]) -> Resul
 
         write_trimmed_record(&mut writer, record.name(), out_seq, out_qual)?;
     }
+    writer.into_inner().finish()?;
 
     let adapter_rate = if total_reads > 0 {
         trimmed_reads as f64 / total_reads as f64
@@ -1065,10 +1069,16 @@ fn builtin_detect_adapters(path: &str) -> Result<Value> {
         if total_reads >= max_reads {
             break;
         }
-        match reader.read_record(&mut record) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
+        let damaged = |error: std::io::Error| {
+            BioLangError::runtime(
+                ErrorKind::IOError,
+                format!("'{path}' has a record that is not valid FASTQ: {error}"),
+                None,
+            )
+        };
+        crate::io::skip_blank_lines(reader.get_mut()).map_err(damaged)?;
+        if reader.read_record(&mut record).map_err(damaged)? == 0 {
+            break;
         }
 
         let seq = record.sequence();
@@ -1168,6 +1178,7 @@ fn builtin_trim_quality(path: &str, output: &str, threshold: f64) -> Result<Valu
         passed_reads += 1;
         write_trimmed_record(&mut writer, record.name(), &seq[..end], &qual[..end])?;
     }
+    writer.into_inner().finish()?;
 
     let mut result = RecordMap::new();
     result.insert("total_reads".to_string(), Value::Int(total_reads));
@@ -1184,7 +1195,7 @@ fn dinucleotide_entropy(seq: &[u8]) -> f64 {
     if seq.len() < 2 {
         return 0.0;
     }
-    let mut counts: HashMap<(u8, u8), usize> = HashMap::new();
+    let mut counts: std::collections::BTreeMap<(u8, u8), usize> = std::collections::BTreeMap::new();
     let total = seq.len() - 1;
     for i in 0..total {
         *counts.entry((seq[i], seq[i + 1])).or_insert(0) += 1;
@@ -1277,6 +1288,7 @@ fn builtin_filter_reads(path: &str, output: &str, opts: &RecordMap) -> Result<Va
         passed += 1;
         write_trimmed_record(&mut writer, record.name(), seq, qual)?;
     }
+    writer.into_inner().finish()?;
 
     let mut result = RecordMap::new();
     result.insert("total".to_string(), Value::Int(total));
@@ -1325,10 +1337,16 @@ fn builtin_read_stats(path: &str) -> Result<Value> {
 
     let mut record = noodles_fastq::Record::default();
     loop {
-        match reader.read_record(&mut record) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
+        let damaged = |error: std::io::Error| {
+            BioLangError::runtime(
+                ErrorKind::IOError,
+                format!("'{path}' has a record that is not valid FASTQ: {error}"),
+                None,
+            )
+        };
+        crate::io::skip_blank_lines(reader.get_mut()).map_err(damaged)?;
+        if reader.read_record(&mut record).map_err(damaged)? == 0 {
+            break;
         }
 
         let seq = record.sequence();
@@ -1553,15 +1571,7 @@ fn builtin_to_interval(val: &Value) -> Result<Value> {
             })?;
 
             for row in t.rows.iter() {
-                let chrom = match &row[chrom_ci] {
-                    Value::Str(s) => s.clone(),
-                    other => {
-                        return Err(BioLangError::type_error(
-                            format!("to_interval() chrom must be Str, got {}", other.type_of()),
-                            None,
-                        ))
-                    }
-                };
+                let chrom = chromosome(&row[chrom_ci])?;
                 let start = val_to_i64(&row[start_ci], "to_interval", "start")?;
                 let end = val_to_i64(&row[end_ci], "to_interval", "end")?;
                 let strand = strand_ci
@@ -1590,6 +1600,15 @@ fn builtin_to_interval(val: &Value) -> Result<Value> {
     }
 }
 
+fn chromosome(value: &Value) -> Result<String> {
+    value.as_name().map(Cow::into_owned).ok_or_else(|| {
+        BioLangError::type_error(
+            format!("to_interval() chrom must be Str, got {}", value.type_of()),
+            None,
+        )
+    })
+}
+
 fn record_to_interval(fields: &RecordMap) -> Result<GenomicInterval> {
     let chrom = fields
         .get("chrom")
@@ -1597,15 +1616,7 @@ fn record_to_interval(fields: &RecordMap) -> Result<GenomicInterval> {
         .ok_or_else(|| {
             BioLangError::type_error("to_interval() record needs 'chrom' or 'seqid' field", None)
         })?;
-    let chrom = match chrom {
-        Value::Str(s) => s.clone(),
-        other => {
-            return Err(BioLangError::type_error(
-                format!("to_interval() chrom must be Str, got {}", other.type_of()),
-                None,
-            ))
-        }
-    };
+    let chrom = chromosome(chrom)?;
     let start = fields.get("start").ok_or_else(|| {
         BioLangError::type_error("to_interval() record needs 'start' field", None)
     })?;
@@ -2036,21 +2047,6 @@ fn wants_no_stream(args: &[Value]) -> bool {
     false
 }
 
-/// Check if second arg is a Record with `stream: true`.
-/// For fasta/fastq: check if user explicitly passed {stream: false} to get table mode.
-fn wants_stream(args: &[Value]) -> bool {
-    if args.len() > 1 {
-        // Mirror of the string form accepted by `wants_no_stream`.
-        if let Value::Str(mode) = &args[1] {
-            return mode.eq_ignore_ascii_case("stream");
-        }
-        if let Value::Record(opts) = &args[1] {
-            return opts.get("stream").map(|v| v.is_truthy()).unwrap_or(false);
-        }
-    }
-    false
-}
-
 fn require_str(val: &Value, func: &str) -> Result<String> {
     match val {
         Value::Str(s) => Ok(s.clone()),
@@ -2218,31 +2214,40 @@ fn opt_bool(opts: &RecordMap, key: &str, default: bool) -> bool {
 // Variant Analysis Builtins
 // ══════════════════════════════════════════════════════════════════════
 
-/// Helper: extract a VCF Table and return (ref_col_idx, alt_col_idx, filter_col_idx, table_ref)
-fn require_vcf_table<'a>(val: &'a Value, func: &str) -> Result<&'a bl_core::value::Table> {
+/// The variants of an argument as a table: a table with a ref column, or the
+/// list of Variants that read_vcf() gives.
+fn require_vcf_table<'a>(
+    val: &'a Value,
+    func: &str,
+) -> Result<std::borrow::Cow<'a, bl_core::value::Table>> {
+    use std::borrow::Cow;
     match val {
-        Value::Table(t) => {
-            if t.col_index("ref").is_none() && t.col_index("REF").is_none() {
-                return Err(BioLangError::type_error(
-                    format!("{func}() table needs 'ref' or 'REF' column"),
+        Value::Table(t) if t.vcf_col("ref").is_some() => Ok(Cow::Borrowed(t)),
+        Value::Table(_) => Err(BioLangError::type_error(
+            format!("{func}() table needs a 'ref' or 'REF' column"),
+            None,
+        )),
+        Value::List(items) => bl_core::value::Table::from_variants(items)
+            .map(Cow::Owned)
+            .ok_or_else(|| {
+                BioLangError::type_error(
+                    format!("{func}() requires a List of Variants or a VCF Table; the list holds other values"),
                     None,
-                ));
-            }
-            Ok(t)
-        }
+                )
+            }),
         other => Err(BioLangError::type_error(
-            format!("{func}() requires a VCF Table, got {}", other.type_of()),
+            format!(
+                "{func}() requires a List of Variants or a VCF Table, got {}",
+                other.type_of()
+            ),
             None,
         )),
     }
 }
 
 fn vcf_ref_alt_cols(t: &bl_core::value::Table) -> (usize, usize) {
-    let ref_ci = t.col_index("ref").or_else(|| t.col_index("REF")).unwrap();
-    let alt_ci = t
-        .col_index("alt")
-        .or_else(|| t.col_index("ALT"))
-        .unwrap_or(ref_ci + 1);
+    let ref_ci = t.vcf_col("ref").unwrap();
+    let alt_ci = t.vcf_col("alt").unwrap_or(ref_ci + 1);
     (ref_ci, alt_ci)
 }
 
@@ -2257,7 +2262,7 @@ fn val_as_str(v: &Value) -> &str {
 /// Left-align and trim variant alleles: remove common suffixes, then common prefixes.
 fn builtin_normalize_variant(args: Vec<Value>) -> Result<Value> {
     let t = require_vcf_table(&args[0], "normalize_variant")?;
-    let (ref_ci, alt_ci) = vcf_ref_alt_cols(t);
+    let (ref_ci, alt_ci) = vcf_ref_alt_cols(&t);
     let pos_ci = t.col_index("pos").or_else(|| t.col_index("POS"));
 
     let mut new_rows: Vec<Vec<Value>> = Vec::with_capacity(t.rows.len());
@@ -2266,30 +2271,45 @@ fn builtin_normalize_variant(args: Vec<Value>) -> Result<Value> {
         let ref_allele = val_as_str(&row[ref_ci]).to_string();
         let alt_allele = val_as_str(&row[alt_ci]).to_string();
 
-        let ref_bytes = ref_allele.as_bytes();
-        let alt_bytes = alt_allele.as_bytes();
-
-        // Trim common suffix
-        let mut r_end = ref_bytes.len();
-        let mut a_end = alt_bytes.len();
-        while r_end > 1 && a_end > 1 && ref_bytes[r_end - 1] == alt_bytes[a_end - 1] {
-            r_end -= 1;
-            a_end -= 1;
+        // A site with several ALT alleles (ALT = T,TAA) loses only what all of
+        // them share with REF, as one position holds for all of them. An
+        // allele that is not bases (`*`, `<DEL>`, `.`) leaves the row as it is.
+        let alts: Vec<&str> = alt_allele.split(',').collect();
+        let bases =
+            |allele: &str| !allele.is_empty() && allele.bytes().all(|b| b.is_ascii_alphabetic());
+        if !bases(&ref_allele) || !alts.iter().all(|alt| bases(alt)) {
+            new_rows.push(row);
+            continue;
         }
-
-        // Trim common prefix (keep at least 1 base)
+        let alleles: Vec<&[u8]> = std::iter::once(ref_allele.as_bytes())
+            .chain(alts.iter().map(|alt| alt.as_bytes()))
+            .collect();
+        let shortest = alleles.iter().map(|a| a.len()).min().unwrap_or(1);
+        // Trim the common suffix, then the common prefix, and keep a base.
+        let mut suffix_trim = 0;
+        while suffix_trim + 1 < shortest
+            && alleles.iter().all(|a| {
+                a[a.len() - 1 - suffix_trim] == alleles[0][alleles[0].len() - 1 - suffix_trim]
+            })
+        {
+            suffix_trim += 1;
+        }
         let mut prefix_trim = 0;
-        while prefix_trim + 1 < r_end
-            && prefix_trim + 1 < a_end
-            && ref_bytes[prefix_trim] == alt_bytes[prefix_trim]
+        while prefix_trim + 1 + suffix_trim < shortest
+            && alleles
+                .iter()
+                .all(|a| a[prefix_trim] == alleles[0][prefix_trim])
         {
             prefix_trim += 1;
         }
-
-        let new_ref = &ref_allele[prefix_trim..r_end];
-        let new_alt = &alt_allele[prefix_trim..a_end];
-        row[ref_ci] = Value::Str(new_ref.to_string());
-        row[alt_ci] = Value::Str(new_alt.to_string());
+        let trimmed = |allele: &str| allele[prefix_trim..allele.len() - suffix_trim].to_string();
+        row[ref_ci] = Value::Str(trimmed(&ref_allele));
+        row[alt_ci] = Value::Str(
+            alts.iter()
+                .map(|alt| trimmed(alt))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
 
         // Adjust position if we trimmed prefix
         if prefix_trim > 0 {
@@ -2313,7 +2333,7 @@ fn builtin_normalize_variant(args: Vec<Value>) -> Result<Value> {
 /// Compute transition/transversion ratio from a VCF table.
 fn builtin_tstv_ratio(args: Vec<Value>) -> Result<Value> {
     let t = require_vcf_table(&args[0], "tstv_ratio")?;
-    let (ref_ci, alt_ci) = vcf_ref_alt_cols(t);
+    let (ref_ci, alt_ci) = vcf_ref_alt_cols(&t);
 
     let mut transitions: u64 = 0;
     let mut transversions: u64 = 0;
@@ -2380,7 +2400,7 @@ fn builtin_het_hom_ratio(args: Vec<Value>) -> Result<Value> {
 /// Comprehensive variant summary: SNP/indel/MNP counts, Ts/Tv, multiallelic count.
 fn builtin_variant_stats(args: Vec<Value>) -> Result<Value> {
     let t = require_vcf_table(&args[0], "variant_stats")?;
-    let (ref_ci, alt_ci) = vcf_ref_alt_cols(t);
+    let (ref_ci, alt_ci) = vcf_ref_alt_cols(&t);
 
     let variant_data: Vec<(String, Vec<String>)> = t
         .rows
@@ -2436,7 +2456,7 @@ fn builtin_variant_stats(args: Vec<Value>) -> Result<Value> {
 /// Decompose multi-nucleotide polymorphisms into individual SNPs.
 fn builtin_decompose_mnp(args: Vec<Value>) -> Result<Value> {
     let t = require_vcf_table(&args[0], "decompose_mnp")?;
-    let (ref_ci, alt_ci) = vcf_ref_alt_cols(t);
+    let (ref_ci, alt_ci) = vcf_ref_alt_cols(&t);
     let pos_ci = t.col_index("pos").or_else(|| t.col_index("POS"));
 
     let mut new_rows = Vec::new();
@@ -2444,7 +2464,8 @@ fn builtin_decompose_mnp(args: Vec<Value>) -> Result<Value> {
         let ref_a = val_as_str(&row[ref_ci]);
         let alt_a = val_as_str(&row[alt_ci]);
 
-        if ref_a.len() == alt_a.len() && ref_a.len() > 1 {
+        // With several ALT alleles the text has the length of none of them.
+        if ref_a.len() == alt_a.len() && ref_a.len() > 1 && !alt_a.contains(',') {
             // Decompose: create one SNP per differing position
             let base_pos: Option<i64> = pos_ci.and_then(|pi| match &row[pi] {
                 Value::Int(p) => Some(*p),
@@ -2512,55 +2533,84 @@ fn require_table<'a>(val: &'a Value, func: &str) -> Result<&'a bl_core::value::T
     }
 }
 
-fn val_as_f64(v: &Value) -> f64 {
-    match v {
-        Value::Int(n) => *n as f64,
-        Value::Float(f) => *f,
-        _ => 0.0,
+/// The gene and the number of each row: the columns `gene` and `name`, else
+/// the first two.
+fn gene_values(table: &Value, name: &str, func: &str) -> Result<Vec<(String, f64)>> {
+    let table = require_table(table, func)?;
+    let gene_column = table.col_index("gene").unwrap_or(0);
+    let value_column = table.col_index(name).unwrap_or(1);
+    if value_column >= table.columns.len() && !table.rows.is_empty() {
+        return Err(BioLangError::type_error(
+            format!("{func}() needs a table with a gene and a {name} column"),
+            None,
+        ));
     }
+    let number = |gene: &str, value: &Value| match value {
+        Value::Int(n) => Ok(*n as f64),
+        Value::Float(f) if !f.is_nan() => Ok(*f),
+        other => Err(BioLangError::type_error(
+            format!("{func}(): the {name} of gene {gene} is not a number, got {other}"),
+            None,
+        )),
+    };
+    table
+        .rows
+        .iter()
+        .map(|row| {
+            let gene = row[gene_column]
+                .as_name()
+                .map_or(".".into(), Cow::into_owned);
+            let value = number(&gene, &row[value_column])?;
+            Ok((gene, value))
+        })
+        .collect()
+}
+
+/// The length of every gene counted. One without a length is an error: a
+/// guess would change the result of every other gene as well.
+fn gene_lengths(
+    counts: &[(String, f64)],
+    lengths: &Value,
+    func: &str,
+) -> Result<HashMap<String, f64>> {
+    let mut lengths: HashMap<String, f64> =
+        gene_values(lengths, "length", func)?.into_iter().collect();
+    lengths.retain(|_, length| *length > 0.0);
+    let without: Vec<&str> = counts
+        .iter()
+        .map(|(gene, _)| gene.as_str())
+        .filter(|gene| !lengths.contains_key(*gene))
+        .collect();
+    let Some(first) = without.first() else {
+        return Ok(lengths);
+    };
+    Err(BioLangError::type_error(
+        format!(
+            "{func}(): {} of {} genes have no length, such as {first}; add their lengths or leave those genes out",
+            without.len(),
+            counts.len()
+        ),
+        None,
+    ))
 }
 
 /// tpm(counts_table, lengths_table) -> Table
 /// Transcripts Per Million normalization.
 /// counts_table: columns [gene, count], lengths_table: columns [gene, length]
 fn builtin_tpm(args: Vec<Value>) -> Result<Value> {
-    let counts = require_table(&args[0], "tpm")?;
-    let lengths = require_table(&args[1], "tpm")?;
+    let counts = gene_values(&args[0], "count", "tpm")?;
+    let lengths = gene_lengths(&counts, &args[1], "tpm")?;
 
-    let gene_ci = counts.col_index("gene").unwrap_or(0);
-    let count_ci = counts.col_index("count").unwrap_or(1);
-    let lg_ci = lengths.col_index("gene").unwrap_or(0);
-    let len_ci = lengths.col_index("length").unwrap_or(1);
-
-    // Build gene -> length map
-    let mut length_map: HashMap<String, f64> = HashMap::new();
-    for row in lengths.rows.iter() {
-        let gene = val_as_str(&row[lg_ci]).to_string();
-        let len = val_as_f64(&row[len_ci]);
-        if len > 0.0 {
-            length_map.insert(gene, len);
-        }
-    }
-
-    // Step 1: RPK (reads per kilobase)
-    let mut rpks: Vec<(String, f64)> = Vec::new();
-    let mut rpk_sum = 0.0;
-    for row in counts.rows.iter() {
-        let gene = val_as_str(&row[gene_ci]).to_string();
-        let count = val_as_f64(&row[count_ci]);
-        let len = length_map.get(&gene).copied().unwrap_or(1000.0);
-        let rpk = count / (len / 1000.0);
-        rpk_sum += rpk;
-        rpks.push((gene, rpk));
-    }
-
-    // Step 2: Scale to per million
-    let scale = rpk_sum / 1_000_000.0;
-    let mut rows = Vec::with_capacity(rpks.len());
-    for (gene, rpk) in rpks {
-        let tpm = if scale > 0.0 { rpk / scale } else { 0.0 };
-        rows.push(vec![Value::Str(gene), Value::Float(tpm)]);
-    }
+    // Reads per kilobase, then scaled so that they add up to a million.
+    let rpk = |(gene, count): &(String, f64)| count / (lengths[gene] / 1000.0);
+    let scale = counts.iter().map(rpk).sum::<f64>() / 1_000_000.0;
+    let rows = counts
+        .iter()
+        .map(|row| {
+            let tpm = if scale > 0.0 { rpk(row) / scale } else { 0.0 };
+            vec![Value::Str(row.0.clone()), Value::Float(tpm)]
+        })
+        .collect();
 
     Ok(Value::Table(bl_core::value::Table::new(
         vec!["gene".to_string(), "tpm".to_string()],
@@ -2571,37 +2621,22 @@ fn builtin_tpm(args: Vec<Value>) -> Result<Value> {
 /// fpkm(counts_table, lengths_table, total_reads) -> Table
 /// Fragments Per Kilobase per Million mapped reads.
 fn builtin_fpkm(args: Vec<Value>) -> Result<Value> {
-    let counts = require_table(&args[0], "fpkm")?;
-    let lengths = require_table(&args[1], "fpkm")?;
+    let counts = gene_values(&args[0], "count", "fpkm")?;
+    let lengths = gene_lengths(&counts, &args[1], "fpkm")?;
     let total_reads = require_float_or_int(&args[2], "fpkm")?;
 
-    let gene_ci = counts.col_index("gene").unwrap_or(0);
-    let count_ci = counts.col_index("count").unwrap_or(1);
-    let lg_ci = lengths.col_index("gene").unwrap_or(0);
-    let len_ci = lengths.col_index("length").unwrap_or(1);
-
-    let mut length_map: HashMap<String, f64> = HashMap::new();
-    for row in lengths.rows.iter() {
-        let gene = val_as_str(&row[lg_ci]).to_string();
-        let len = val_as_f64(&row[len_ci]);
-        if len > 0.0 {
-            length_map.insert(gene, len);
-        }
-    }
-
     let scale = total_reads / 1_000_000.0;
-    let mut rows = Vec::new();
-    for row in counts.rows.iter() {
-        let gene = val_as_str(&row[gene_ci]).to_string();
-        let count = val_as_f64(&row[count_ci]);
-        let len = length_map.get(&gene).copied().unwrap_or(1000.0);
-        let fpkm = if scale > 0.0 && len > 0.0 {
-            count / (scale * (len / 1000.0))
-        } else {
-            0.0
-        };
-        rows.push(vec![Value::Str(gene), Value::Float(fpkm)]);
-    }
+    let rows = counts
+        .into_iter()
+        .map(|(gene, count)| {
+            let fpkm = if scale > 0.0 {
+                count / (scale * (lengths[&gene] / 1000.0))
+            } else {
+                0.0
+            };
+            vec![Value::Str(gene), Value::Float(fpkm)]
+        })
+        .collect();
 
     Ok(Value::Table(bl_core::value::Table::new(
         vec!["gene".to_string(), "fpkm".to_string()],
@@ -2612,20 +2647,15 @@ fn builtin_fpkm(args: Vec<Value>) -> Result<Value> {
 /// cpm(counts_table) -> Table
 /// Counts Per Million normalization.
 fn builtin_cpm(args: Vec<Value>) -> Result<Value> {
-    let counts = require_table(&args[0], "cpm")?;
-    let gene_ci = counts.col_index("gene").unwrap_or(0);
-    let count_ci = counts.col_index("count").unwrap_or(1);
-
-    let total: f64 = counts.rows.iter().map(|r| val_as_f64(&r[count_ci])).sum();
-    let scale = total / 1_000_000.0;
-
-    let mut rows = Vec::new();
-    for row in counts.rows.iter() {
-        let gene = val_as_str(&row[gene_ci]).to_string();
-        let count = val_as_f64(&row[count_ci]);
-        let cpm = if scale > 0.0 { count / scale } else { 0.0 };
-        rows.push(vec![Value::Str(gene), Value::Float(cpm)]);
-    }
+    let counts = gene_values(&args[0], "count", "cpm")?;
+    let scale = counts.iter().map(|(_, count)| count).sum::<f64>() / 1_000_000.0;
+    let rows = counts
+        .into_iter()
+        .map(|(gene, count)| {
+            let cpm = if scale > 0.0 { count / scale } else { 0.0 };
+            vec![Value::Str(gene), Value::Float(cpm)]
+        })
+        .collect();
 
     Ok(Value::Table(bl_core::value::Table::new(
         vec!["gene".to_string(), "cpm".to_string()],
@@ -2801,7 +2831,7 @@ fn open_bam_reader(
     path: &str,
 ) -> Result<(
     noodles_sam::Header,
-    noodles_bam::io::Reader<noodles_bgzf::io::Reader<std::io::BufReader<std::fs::File>>>,
+    noodles_bam::io::Reader<noodles_bgzf::io::Reader<crate::bgzf_blocks::BlockFile>>,
 )> {
     let file = std::fs::File::open(path).map_err(|e| {
         BioLangError::runtime(
@@ -2810,8 +2840,7 @@ fn open_bam_reader(
             None,
         )
     })?;
-    let buf = std::io::BufReader::new(file);
-    let mut reader = noodles_bam::io::Reader::new(buf);
+    let mut reader = noodles_bam::io::Reader::new(crate::bgzf_blocks::block_file(file));
     let header = reader.read_header().map_err(|e| {
         BioLangError::runtime(
             ErrorKind::IOError,
@@ -2824,9 +2853,7 @@ fn open_bam_reader(
 
 /// Read next BAM record; returns false on EOF.
 fn read_next_bam(
-    reader: &mut noodles_bam::io::Reader<
-        noodles_bgzf::io::Reader<std::io::BufReader<std::fs::File>>,
-    >,
+    reader: &mut noodles_bam::io::Reader<noodles_bgzf::io::Reader<crate::bgzf_blocks::BlockFile>>,
     header: &noodles_sam::Header,
     record: &mut noodles_sam::alignment::RecordBuf,
 ) -> Result<bool> {
@@ -3274,27 +3301,13 @@ fn builtin_on_target(args: Vec<Value>) -> Result<Value> {
     let bed_path = require_str(&args[1], "on_target")?;
 
     // Load BED regions
-    let bed_content = std::fs::read_to_string(&bed_path).map_err(|e| {
-        BioLangError::runtime(
-            ErrorKind::IOError,
-            format!("cannot read '{bed_path}': {e}"),
-            None,
-        )
-    })?;
+    let targets =
+        crate::io::open_lines(&bed_path, "on_target", "bed")?.all(bl_core::bio_rows::bed_values)?;
     let mut regions: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-    for line in bed_content.lines() {
-        if line.starts_with('#')
-            || bio_core::bed_header::is_bed_header_line(line)
-            || line.is_empty()
-        {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() >= 3 {
-            let chrom = fields[0].to_string();
-            let start: i64 = fields[1].parse().unwrap_or(0);
-            let end: i64 = fields[2].parse().unwrap_or(0);
-            regions.entry(chrom).or_default().push((start, end));
+    for target in targets {
+        if let [Value::Str(chrom), Value::Int(start), Value::Int(end), ..] = target.as_slice() {
+            let region = regions.entry(chrom.clone()).or_default();
+            region.push((*start, *end));
         }
     }
     for intervals in regions.values_mut() {

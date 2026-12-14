@@ -3,6 +3,7 @@
 //! Functions: fit_ic50, dose_response_curve, auc_response,
 //! bliss_synergy, loewe_synergy, drug_rank.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, Table, Value};
@@ -50,14 +51,6 @@ pub fn call_drug_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-fn to_f64(v: &Value) -> f64 {
-    match v {
-        Value::Float(f) => *f,
-        Value::Int(n) => *n as f64,
-        _ => 0.0,
-    }
-}
-
 fn require_f64_list(val: &Value, func: &str) -> Result<Vec<f64>> {
     match val {
         Value::List(l) => l
@@ -104,12 +97,7 @@ fn four_pl(conc: f64, ic50: f64, slope: f64, top: f64, bottom: f64) -> f64 {
 fn solve_small(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     for col in 0..n {
-        let pivot = (col..n).max_by(|&i, &j| {
-            a[i][col]
-                .abs()
-                .partial_cmp(&a[j][col].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        let pivot = (col..n).max_by(|&i, &j| a[i][col].abs().order(&a[j][col].abs()))?;
         if a[pivot][col].abs() < 1e-300 {
             return None;
         }
@@ -187,7 +175,7 @@ fn builtin_fit_ic50(args: Vec<Value>) -> Result<Value> {
         .copied()
         .filter(|&c| c > 0.0)
         .collect();
-    distinct.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    distinct.sort_by(|a, b| a.order(b));
     distinct.dedup();
     if distinct.len() < 4 {
         return fail(
@@ -206,10 +194,10 @@ fn builtin_fit_ic50(args: Vec<Value>) -> Result<Value> {
     // Start from what the data shows: the response at the lowest and highest
     // dose, and the dose whose response is nearest halfway between them.
     let lowest = (0..concentrations.len())
-        .min_by(|&i, &j| concentrations[i].partial_cmp(&concentrations[j]).unwrap())
+        .min_by(|&i, &j| concentrations[i].order(&concentrations[j]))
         .unwrap();
     let highest = (0..concentrations.len())
-        .max_by(|&i, &j| concentrations[i].partial_cmp(&concentrations[j]).unwrap())
+        .max_by(|&i, &j| concentrations[i].order(&concentrations[j]))
         .unwrap();
     let (top0, bottom0) = (responses[lowest], responses[highest]);
     let half = (top0 + bottom0) / 2.0;
@@ -218,8 +206,7 @@ fn builtin_fit_ic50(args: Vec<Value>) -> Result<Value> {
         .min_by(|&i, &j| {
             (responses[i] - half)
                 .abs()
-                .partial_cmp(&(responses[j] - half).abs())
-                .unwrap()
+                .order(&(responses[j] - half).abs())
         })
         .unwrap();
 
@@ -308,10 +295,10 @@ fn builtin_fit_ic50(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_dose_response_curve(args: Vec<Value>) -> Result<Value> {
     let concentrations = require_f64_list(&args[0], "dose_response_curve")?;
-    let ic50 = to_f64(&args[1]);
-    let slope = to_f64(&args[2]);
-    let top = to_f64(&args[3]);
-    let bottom = to_f64(&args[4]);
+    let ic50 = bl_core::bio_rows::known_number(&args[1], "dose_response_curve")?;
+    let slope = bl_core::bio_rows::known_number(&args[2], "dose_response_curve")?;
+    let top = bl_core::bio_rows::known_number(&args[3], "dose_response_curve")?;
+    let bottom = bl_core::bio_rows::known_number(&args[4], "dose_response_curve")?;
 
     let result: Vec<Value> = concentrations
         .iter()
@@ -337,7 +324,7 @@ fn builtin_auc_response(args: Vec<Value>) -> Result<Value> {
         .zip(viabilities.iter())
         .map(|(&c, &v)| (c, v))
         .collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    pairs.sort_by(|a, b| a.0.order(&b.0));
 
     let min_c = pairs[0].0;
     let max_c = pairs[pairs.len() - 1].0;
@@ -376,9 +363,9 @@ fn builtin_auc_response(args: Vec<Value>) -> Result<Value> {
 // ── bliss_synergy ─────────────────────────────────────────────────────
 
 fn builtin_bliss_synergy(args: Vec<Value>) -> Result<Value> {
-    let viab_a = to_f64(&args[0]);
-    let viab_b = to_f64(&args[1]);
-    let viab_combo = to_f64(&args[2]);
+    let viab_a = bl_core::bio_rows::known_number(&args[0], "bliss_synergy")?;
+    let viab_b = bl_core::bio_rows::known_number(&args[1], "bliss_synergy")?;
+    let viab_combo = bl_core::bio_rows::known_number(&args[2], "bliss_synergy")?;
 
     // Under Bliss independence the surviving fractions multiply. The excess
     // is how much more the combination kills than that, in percentage points:
@@ -390,11 +377,11 @@ fn builtin_bliss_synergy(args: Vec<Value>) -> Result<Value> {
 // ── loewe_synergy ────────────────────────────────────────────────────
 
 fn builtin_loewe_synergy(args: Vec<Value>) -> Result<Value> {
-    let ic50_a = to_f64(&args[0]);
-    let ic50_b = to_f64(&args[1]);
-    let conc_a = to_f64(&args[2]);
-    let conc_b = to_f64(&args[3]);
-    let effect = to_f64(&args[4]);
+    let ic50_a = bl_core::bio_rows::known_number(&args[0], "loewe_synergy")?;
+    let ic50_b = bl_core::bio_rows::known_number(&args[1], "loewe_synergy")?;
+    let conc_a = bl_core::bio_rows::known_number(&args[2], "loewe_synergy")?;
+    let conc_b = bl_core::bio_rows::known_number(&args[3], "loewe_synergy")?;
+    let effect = bl_core::bio_rows::known_number(&args[4], "loewe_synergy")?;
     let fail = |message: &str| {
         Err(BioLangError::runtime(
             ErrorKind::TypeError,
@@ -448,13 +435,18 @@ fn builtin_drug_rank(args: Vec<Value>) -> Result<Value> {
         .rows
         .iter()
         .enumerate()
-        .map(|(i, row)| (i, to_f64(&row[ic50_col])))
-        .collect();
+        .map(|(i, row)| match &row[ic50_col] {
+            // A drug without an IC50 comes last, either way round.
+            Value::Nil => Ok((i, f64::NAN)),
+            Value::Float(f) if f.is_nan() => Ok((i, f64::NAN)),
+            ic50 => Ok((i, bl_core::bio_rows::known_number(ic50, "drug_rank")?)),
+        })
+        .collect::<Result<_>>()?;
 
     if ascending {
-        indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        indexed.sort_by(|a, b| a.1.order(&b.1));
     } else {
-        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        indexed.sort_by(|a, b| a.1.order_down(&b.1));
     }
 
     let mut out_columns = table.columns.clone();
@@ -463,9 +455,13 @@ fn builtin_drug_rank(args: Vec<Value>) -> Result<Value> {
     let rows: Vec<Vec<Value>> = indexed
         .iter()
         .enumerate()
-        .map(|(rank, (orig_idx, _))| {
+        .map(|(rank, (orig_idx, ic50))| {
             let mut row = table.rows[*orig_idx].clone();
-            row.push(Value::Int((rank + 1) as i64));
+            row.push(if ic50.is_nan() {
+                Value::Nil
+            } else {
+                Value::Int((rank + 1) as i64)
+            });
             row
         })
         .collect();

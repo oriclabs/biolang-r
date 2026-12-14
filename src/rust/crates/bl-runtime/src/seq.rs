@@ -11,10 +11,11 @@
 //! All logic delegates to `bio_core::seq_ops` — pure string transforms.
 //! `resolve` uses the fetch hook for WASM-safe HTTP.
 
+use bl_core::bio_core::number_order::NumberOrder;
 use bl_core::error::{BioLangError, ErrorKind, Result};
 use bl_core::value::RecordMap;
 use bl_core::value::{Arity, BioSequence, Table, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub fn seq_builtin_list() -> Vec<(&'static str, Arity)> {
     vec![
@@ -268,20 +269,30 @@ pub fn call_seq_builtin(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         "kmers" => {
             let seq = get_seq_data(&args[0], "kmers")?;
-            let k = require_int(&args[1], "kmers")? as usize;
+            let k = require_int(&args[1], "kmers")?;
+            if k < 1 {
+                return Err(BioLangError::runtime(
+                    ErrorKind::TypeError,
+                    format!("kmers() k must be at least 1, got {k}"),
+                    None,
+                ));
+            }
+            let k = k as usize;
+            let count = (seq.len() + 1).saturating_sub(k);
+            bl_core::memory::ensure(
+                count.saturating_mul(std::mem::size_of::<&str>()),
+                &format!("kmers(): a list of {count} k-mers"),
+            )?;
             let result = bl_core::bio_core::seq_ops::kmers(&seq, k);
+            let kmers = result.into_iter().map(|s| Value::Str(s.to_string()));
             Ok(Value::List(
-                result
-                    .into_iter()
-                    .map(|s| Value::Str(s.to_string()))
-                    .collect::<Vec<_>>()
-                    .into(),
+                bl_core::memory::collect(kmers, "the list of k-mers")?.into(),
             ))
         }
         "find_orfs" => {
             let seq = get_seq_data(&args[0], "find_orfs")?;
             let min_length = if args.len() > 1 {
-                require_int(&args[1], "find_orfs")? as usize
+                bl_core::bio_rows::whole_number(&args[1], "find_orfs")?
             } else {
                 100
             };
@@ -1122,7 +1133,7 @@ fn builtin_blast(args: &[Value]) -> Result<Value> {
         }
     }
 
-    hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| a.1.order_down(&b.1));
     hits.truncate(10);
 
     let result: Vec<Value> = hits
@@ -1156,11 +1167,11 @@ fn builtin_diff_table(args: &[Value]) -> Result<Value> {
 
     if let Some(ref key) = key_col {
         // Key-based matching
-        let map_a: HashMap<String, &RecordMap> = rows_a
+        let map_a: BTreeMap<String, &RecordMap> = rows_a
             .iter()
             .filter_map(|r| r.get(key).map(|v| (format!("{v}"), r)))
             .collect();
-        let map_b: HashMap<String, &RecordMap> = rows_b
+        let map_b: BTreeMap<String, &RecordMap> = rows_b
             .iter()
             .filter_map(|r| r.get(key).map(|v| (format!("{v}"), r)))
             .collect();
@@ -1253,7 +1264,7 @@ fn extract_rows(val: &Value, func: &str) -> Result<Vec<RecordMap>> {
 
 fn diff_records(key: &str, a: &RecordMap, b: &RecordMap) -> Vec<Value> {
     let mut diffs = Vec::new();
-    let all_keys: HashSet<&String> = a.keys().chain(b.keys()).collect();
+    let all_keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     for field in all_keys {
         let va = a.get(field);
         let vb = b.get(field);
@@ -1351,7 +1362,7 @@ fn builtin_qc_report(args: &[Value]) -> Result<Value> {
     let mean_len = total_bases as f64 / total_reads.max(1) as f64;
 
     // Quality stats
-    qual_sums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    qual_sums.sort_by(|a, b| a.order(b));
     let mean_quality = if qual_sums.is_empty() {
         0.0
     } else {
@@ -1424,8 +1435,8 @@ fn builtin_qc_report(args: &[Value]) -> Result<Value> {
 
 fn builtin_primer_design(args: &[Value]) -> Result<Value> {
     let seq = get_seq_data_or_str(&args[0], "primer_design")?.to_uppercase();
-    let target_start = require_int(&args[1], "primer_design")? as usize;
-    let target_end = require_int(&args[2], "primer_design")? as usize;
+    let target_start = bl_core::bio_rows::whole_number(&args[1], "primer_design")?;
+    let target_end = bl_core::bio_rows::whole_number(&args[2], "primer_design")?;
 
     if target_start >= target_end || target_end > seq.len() {
         return Err(BioLangError::runtime(
@@ -1438,26 +1449,19 @@ fn builtin_primer_design(args: &[Value]) -> Result<Value> {
     // Parse options
     let (min_len, max_len, min_tm, max_tm, min_gc, max_gc) = match args.get(3) {
         Some(Value::Record(opts)) => {
-            let get_f = |k: &str, def: f64| -> f64 {
-                match opts.get(k) {
-                    Some(Value::Float(f)) => *f,
-                    Some(Value::Int(n)) => *n as f64,
-                    _ => def,
-                }
+            let get_f = |k: &str, def: f64| {
+                crate::arguments::number_or(opts.get(k), def, "primer_design", k)
             };
-            let get_i = |k: &str, def: usize| -> usize {
-                match opts.get(k) {
-                    Some(Value::Int(n)) => *n as usize,
-                    _ => def,
-                }
+            let get_i = |k: &str, def: usize| {
+                crate::arguments::whole_or(opts.get(k), def, "primer_design", k)
             };
             (
-                get_i("min_length", 18),
-                get_i("max_length", 25),
-                get_f("min_tm", 55.0),
-                get_f("max_tm", 65.0),
-                get_f("min_gc", 0.4),
-                get_f("max_gc", 0.6),
+                get_i("min_length", 18)?,
+                get_i("max_length", 25)?,
+                get_f("min_tm", 55.0)?,
+                get_f("max_tm", 65.0)?,
+                get_f("min_gc", 0.4)?,
+                get_f("max_gc", 0.6)?,
             )
         }
         _ => (18, 25, 55.0, 65.0, 0.4, 0.6),
@@ -1560,7 +1564,7 @@ fn builtin_primer_design(args: &[Value]) -> Result<Value> {
             }
         }
     }
-    fwd_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fwd_candidates.sort_by(|a, b| a.1.order_down(&b.1));
     fwd_candidates.truncate(10);
 
     // Collect reverse primer candidates (downstream of target)
@@ -1580,7 +1584,7 @@ fn builtin_primer_design(args: &[Value]) -> Result<Value> {
             }
         }
     }
-    rev_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    rev_candidates.sort_by(|a, b| a.1.order_down(&b.1));
     rev_candidates.truncate(10);
 
     // Pair top forward and reverse primers
@@ -1628,9 +1632,7 @@ fn builtin_primer_design(args: &[Value]) -> Result<Value> {
                 f64::NEG_INFINITY
             }
         };
-        score(b)
-            .partial_cmp(&score(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
+        score(b).order(&score(a))
     });
     pairs.truncate(3);
     Ok(Value::List((pairs).into()))
@@ -1917,15 +1919,12 @@ fn builtin_go_enrichment(args: &[Value]) -> Result<Value> {
     let gene_list = match &args[0] {
         Value::List(list) => list
             .iter()
-            .map(|v| match v {
-                Value::Str(s) => Ok(s.to_uppercase()),
-                other => Err(BioLangError::type_error(
-                    format!(
-                        "go_enrichment() gene list must contain strings, got {}",
-                        other.type_of()
-                    ),
-                    None,
-                )),
+            .map(|v| {
+                let otherwise = format!(
+                    "go_enrichment() gene list must contain strings, got {}",
+                    v.type_of()
+                );
+                Ok(crate::arguments::gene_name(v, &otherwise)?.to_uppercase())
             })
             .collect::<Result<Vec<_>>>()?,
         other => {
@@ -1952,7 +1951,7 @@ fn builtin_go_enrichment(args: &[Value]) -> Result<Value> {
         _ => go_biological_process_terms(), // default
     };
 
-    let gene_set: HashSet<String> = gene_list.iter().cloned().collect();
+    let gene_set: std::collections::BTreeSet<String> = gene_list.iter().cloned().collect();
     let n_input = gene_set.len();
     let n_bg: usize = 20000; // approximate human protein-coding gene count
 
@@ -2000,7 +1999,7 @@ fn builtin_go_enrichment(args: &[Value]) -> Result<Value> {
     }
 
     // Sort by p-value ascending
-    results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    results.sort_by(|a, b| a.0.order(&b.0));
 
     // Apply Benjamini-Hochberg correction and take top 20
     let n_tests = results.len().max(1);
@@ -3303,6 +3302,7 @@ fn builtin_read_pdf(args: &[Value]) -> Result<Value> {
 
         #[cfg(feature = "native")]
         {
+            bl_core::memory::ensure_file(path, "read_pdf()")?;
             let bytes = std::fs::read(path).map_err(|e| {
                 BioLangError::runtime(ErrorKind::IOError, format!("read_pdf(): {e}"), None)
             })?;
@@ -3745,7 +3745,7 @@ fn builtin_find_pattern(args: Vec<Value>) -> Result<Value> {
     let seq = get_seq_data_or_str(&args[0], "find_pattern")?;
     let pattern_raw = get_seq_data_or_str(&args[1], "find_pattern")?;
     let max_mm = if args.len() > 2 {
-        require_int(&args[2], "find_pattern")? as usize
+        bl_core::bio_rows::whole_number(&args[2], "find_pattern")?
     } else {
         0
     };
@@ -3812,7 +3812,7 @@ fn builtin_find_pattern(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_kmer_index(args: Vec<Value>) -> Result<Value> {
     let seq = get_seq_data_or_str(&args[0], "kmer_index")?;
-    let k = require_int(&args[1], "kmer_index")? as usize;
+    let k = bl_core::bio_rows::whole_number(&args[1], "kmer_index")?;
 
     if k == 0 || k > seq.len() {
         return Ok(Value::Record(RecordMap::new().into()));
@@ -3853,9 +3853,9 @@ fn builtin_windows(args: Vec<Value>) -> Result<Value> {
         Value::Protein(_) => Some("protein"),
         _ => None,
     };
-    let size = require_int(&args[1], "windows")? as usize;
+    let size = bl_core::bio_rows::whole_number(&args[1], "windows")?;
     let step = if args.len() > 2 {
-        require_int(&args[2], "windows")? as usize
+        bl_core::bio_rows::whole_number(&args[2], "windows")?
     } else {
         1
     };
@@ -3880,6 +3880,7 @@ fn builtin_windows(args: Vec<Value>) -> Result<Value> {
         };
         fields.insert("seq".to_string(), window_value);
         fields.insert("length".to_string(), Value::Int(size as i64));
+        bl_core::memory::room(&mut windows, "the list of windows")?;
         windows.push(Value::Record((fields).into()));
         pos += step;
     }
@@ -3892,7 +3893,7 @@ fn builtin_windows(args: Vec<Value>) -> Result<Value> {
 fn builtin_gc_skew(args: Vec<Value>) -> Result<Value> {
     let seq = get_seq_data_or_str(&args[0], "gc_skew")?;
     let window_size = if args.len() > 1 {
-        require_int(&args[1], "gc_skew")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "gc_skew")?
     } else {
         1000
     };
@@ -4549,12 +4550,12 @@ fn builtin_align_legacy(args: Vec<Value>) -> Result<Value> {
 fn builtin_entropy(args: Vec<Value>) -> Result<Value> {
     let seq = get_seq_data_or_str(&args[0], "entropy")?;
     let window = if args.len() > 1 {
-        require_int(&args[1], "entropy")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "entropy")?
     } else {
         100
     };
     let step = if args.len() > 2 {
-        require_int(&args[2], "entropy")? as usize
+        bl_core::bio_rows::whole_number(&args[2], "entropy")?
     } else {
         1
     };
@@ -4568,7 +4569,7 @@ fn builtin_entropy(args: Vec<Value>) -> Result<Value> {
         if len == 0.0 {
             return 0.0;
         }
-        let mut counts: HashMap<char, usize> = HashMap::new();
+        let mut counts: std::collections::BTreeMap<char, usize> = std::collections::BTreeMap::new();
         for c in s.chars() {
             *counts.entry(c.to_ascii_uppercase()).or_insert(0) += 1;
         }
@@ -4623,6 +4624,12 @@ fn builtin_iupac_match(args: Vec<Value>) -> Result<Value> {
 
 fn builtin_six_frame_translate(args: Vec<Value>) -> Result<Value> {
     let dna = get_seq_data_or_str(&args[0], "six_frame_translate")?.to_uppercase();
+    if !dna.is_ascii() {
+        return Err(BioLangError::type_error(
+            "six_frame_translate() requires a DNA sequence",
+            None,
+        ));
+    }
     let rc = bl_core::bio_core::seq_ops::reverse_complement_dna(&dna);
     let mut results = Vec::new();
     for (seq_str, sign) in [(&dna, 1i32), (&rc, -1i32)] {
@@ -4669,28 +4676,14 @@ fn builtin_six_frame_translate(args: Vec<Value>) -> Result<Value> {
 fn builtin_cpg_islands(args: Vec<Value>) -> Result<Value> {
     let seq = get_seq_data_or_str(&args[0], "cpg_islands")?.to_uppercase();
     let min_length = if args.len() > 1 {
-        require_int(&args[1], "cpg_islands")? as usize
+        bl_core::bio_rows::whole_number(&args[1], "cpg_islands")?
     } else {
         200
     };
-    let gc_threshold = if args.len() > 2 {
-        match &args[2] {
-            Value::Float(f) => *f,
-            Value::Int(n) => *n as f64,
-            _ => 0.5,
-        }
-    } else {
-        0.5
-    };
-    let obs_exp_threshold = if args.len() > 3 {
-        match &args[3] {
-            Value::Float(f) => *f,
-            Value::Int(n) => *n as f64,
-            _ => 0.6,
-        }
-    } else {
-        0.6
-    };
+    let gc_threshold =
+        crate::arguments::number_or(args.get(2), 0.5, "cpg_islands", "gc_threshold")?;
+    let obs_exp_threshold =
+        crate::arguments::number_or(args.get(3), 0.6, "cpg_islands", "obs_exp_threshold")?;
 
     let window = 200usize;
     let step = 100usize;
@@ -4833,7 +4826,7 @@ fn builtin_splice_sites(args: Vec<Value>) -> Result<Value> {
 // ── genomic_bins(chrom_sizes, bin_size) ──────────────────────────────
 
 fn builtin_genomic_bins(args: Vec<Value>) -> Result<Value> {
-    let bin_size = require_int(&args[1], "genomic_bins")? as usize;
+    let bin_size = bl_core::bio_rows::whole_number(&args[1], "genomic_bins")?;
     if bin_size == 0 {
         return Err(BioLangError::runtime(
             ErrorKind::TypeError,
@@ -4873,7 +4866,7 @@ fn builtin_genomic_bins(args: Vec<Value>) -> Result<Value> {
 // ── tile_genome(chrom_sizes, tile_size, overlap=0) ───────────────────
 
 fn builtin_tile_genome(args: Vec<Value>) -> Result<Value> {
-    let tile_size = require_int(&args[1], "tile_genome")? as usize;
+    let tile_size = bl_core::bio_rows::whole_number(&args[1], "tile_genome")?;
     if tile_size == 0 {
         return Err(BioLangError::runtime(
             ErrorKind::TypeError,
@@ -4882,7 +4875,7 @@ fn builtin_tile_genome(args: Vec<Value>) -> Result<Value> {
         ));
     }
     let overlap = if args.len() > 2 {
-        require_int(&args[2], "tile_genome")? as usize
+        bl_core::bio_rows::whole_number(&args[2], "tile_genome")?
     } else {
         0
     };
@@ -4948,9 +4941,9 @@ fn extract_chrom_sizes(val: &Value, func: &str) -> Result<Vec<(String, usize)>> 
             for item in list.iter() {
                 match item {
                     Value::Record(fields) => {
-                        let chrom = match fields.get("chrom") {
-                            Some(Value::Str(s)) => s.clone(),
-                            _ => {
+                        let chrom = match fields.get("chrom").and_then(Value::as_name) {
+                            Some(name) => name.into_owned(),
+                            None => {
                                 return Err(BioLangError::type_error(
                                     format!(
                                         "{func}() chrom_sizes records must have 'chrom' Str field"
